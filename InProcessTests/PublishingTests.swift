@@ -279,6 +279,12 @@ import ImageIO
         XCTAssertEqual(second.mediaURL?.absoluteString, "https://ipfs.decentralized-content.com/ipfs/bafy123")
         XCTAssertNotNil(second.publishedDate)
         XCTAssertEqual(second.websiteURL?.absoluteString, "https://inprocess.world/collect/bsep:0x599e831da71bd2b8d0f52a2a3831844c6c0c016d/41")
+
+        let ethMoment = TimelineResponse.Moment(address: "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d", token_id: "9", chain_id: 1, uri: "ar://eth")
+        XCTAssertEqual(ethMoment.websiteURL?.absoluteString, "https://inprocess.world/collect/eth:0x599e831da71bd2b8d0f52a2a3831844c6c0c016d/9")
+
+        let unknownChainMoment = TimelineResponse.Moment(address: "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d", token_id: "9", chain_id: 999999, uri: "ar://other")
+        XCTAssertNil(unknownChainMoment.websiteURL)
     }
 
     func testLoadPostsPaginatesDeduplicatesRefreshesAndClearsOnSignOut() async throws {
