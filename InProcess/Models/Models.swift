@@ -280,9 +280,14 @@ struct TimelineResponse: Decodable, Equatable {
         var websiteURL: URL? {
             let chain: String
             switch chain_id {
-            case 8453: chain = "base"
-            case 84532: chain = "bsep"
             case 1: chain = "eth"
+            case 10: chain = "oeth"
+            case 424: chain = "pgn"
+            case 8453: chain = "base"
+            case 42161: chain = "arb"
+            case 81457: chain = "blast"
+            case 84532: chain = "bsep"
+            case 7777777: chain = "zora"
             default: return nil
             }
             return URL(string: "https://inprocess.world/collect/\(chain):\(address)/\(token_id)")
