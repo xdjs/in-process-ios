@@ -914,4 +914,22 @@ import Photos
         XCTAssertEqual(api.creates, 1)
         XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1720000000")
     }
+    func testLegacyPhotoConsentDoesNotAutoPublishPreExistingVideos() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        // Simulate a configuration saved before video support existed (includesVideos == nil).
+        try worker.store.update { $0.configuration?.includesVideos = nil }
+        library.items = [
+            LibraryPhoto(id: "existing-vid", revision: "v1", mime: "video/quicktime", fileExtension: "mov", creationDate: Date(timeIntervalSince1970: 1_720_000_000)),
+            LibraryPhoto(id: "existing-pic", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: Date(timeIntervalSince1970: 1_720_000_010)),
+        ]
+        await worker.scan()
+        XCTAssertNil(worker.record(for: "existing-vid"))
+        XCTAssertEqual(worker.itemState("existing-vid"), .unapproved)
+        XCTAssertNotNil(worker.record(for: "existing-pic"))
+        // Explicit approval queues the video.
+        await worker.approve(["existing-vid"])
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(worker.record(for: "existing-vid")?.status, .published)
+        XCTAssertEqual(api.creates, 2)
+    }
 }

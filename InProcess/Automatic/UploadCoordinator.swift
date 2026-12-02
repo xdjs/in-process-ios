@@ -141,7 +141,7 @@ final class UploadCoordinator {
                 if let albumID { album = albumID } else { album = try await log.trace(.albumCreate, .library) { try await library.createAlbum() } }
                 log.emit(.albumSelection, .setup, [.album: .correlated(album), .existing: .flag(albumID != nil)])
                 _ = try await library.photos(in: album)
-                try store.update { $0.configuration = AutomaticConfiguration(owner: owner, destination: destination, albumID: album, autoUpload: autoUpload); $0.blocker = nil }
+                try store.update { $0.configuration = AutomaticConfiguration(owner: owner, destination: destination, albumID: album, autoUpload: autoUpload, includesVideos: true); $0.blocker = nil }
                 log.emit(.configuration, .setup, [.configured: .flag(true)])
                 do { try log.trace(.extensionEnable, .photokit, [.cellular: .flag(true)]) { try enableTransfers(cellular: true) } }
                 catch {
@@ -272,7 +272,8 @@ final class UploadCoordinator {
                     }
                     for photo in sortedPhotos {
                         guard !state.records.contains(where: { $0.draft.owner.lowercased() == configuration.owner.lowercased() && $0.draft.sourceAssetID == photo.id && $0.status != .canceled }) else { deduplicated += 1; continue }
-                        guard configuration.uploadsAutomatically || approving.contains(photo.id) else { continue } // Waits for approval.
+                        let autoEligible = photo.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+                        guard autoEligible || approving.contains(photo.id) else { continue } // Waits for approval.
                         var draft = Draft(owner: configuration.owner, destination: configuration.destination)
                         draft.sourceAssetID = photo.id; draft.mediaMIME = photo.mime; draft.mediaExtension = photo.fileExtension
                         draft.capturedAt = photo.creationDate
@@ -315,6 +316,7 @@ final class UploadCoordinator {
             do {
                 let returned = try store.update { state -> [UUID] in
                     state.configuration?.autoUpload = automatic
+                    if automatic { state.configuration?.includesVideos = true }
                     return automatic ? [] : Self.returnToWaiting(&state, assetIDs: nil)
                 }
                 await cancelTransfers(returned)

@@ -30,7 +30,11 @@ struct AutomaticConfiguration: Codable, Equatable {
     /// Whether photos added to the album are queued without asking. Missing in configurations saved before
     /// this setting existed, which always uploaded automatically.
     var autoUpload: Bool?
+    /// Whether the user has consented to automatic video uploads. Missing in configurations saved before
+    /// video support existed, so pre-existing album videos wait for explicit approval after an upgrade.
+    var includesVideos: Bool?
     var uploadsAutomatically: Bool { autoUpload ?? true }
+    var autoUploadsVideos: Bool { uploadsAutomatically && includesVideos == true }
 }
 enum QueueStatus: String, Codable { case pending, uploading, published, failed, canceled, uncertain }
 struct UploadRecord: Codable, Identifiable {
