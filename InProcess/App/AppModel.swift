@@ -507,7 +507,14 @@ final class AppModel {
                     draft?.stage = .uncertain
                     if let locked = draft { try? drafts.save(locked) }
                     self.error = "The response was interrupted. Your Moment may already be published. Check its status before doing anything else."
-                } else { handle(error) }
+                } else {
+                    if case AppError.rejectedMedia = error, var current = draft, current.mediaURI == nil, current.stage == .uploadingPhoto {
+                        current.stage = .draft
+                        try? drafts.save(current)
+                        draft = current
+                    }
+                    handle(error)
+                }
             }
         }
     }

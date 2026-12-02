@@ -176,10 +176,10 @@ struct InProcessAPI: InProcessServing {
         if (200..<300).contains(http.statusCode) { return publicURL.absoluteString }
         if [400, 409].contains(http.statusCode), try await existingObject(publicURL, equals: data) { return publicURL.absoluteString }
         if http.statusCode == 413 {
-            throw AppError.message("This file is larger than In Process storage currently accepts. Try a shorter or smaller file.")
+            throw AppError.rejectedMedia("This file is larger than In Process storage currently accepts. Try a shorter or smaller file.")
         }
         if http.statusCode == 415 {
-            throw AppError.message("This media format is not accepted by In Process storage.")
+            throw AppError.rejectedMedia("This media format is not accepted by In Process storage.")
         }
         throw AppError.message("Media storage is unavailable (\(http.statusCode)). Your draft is saved. No funding is needed in this app.")
     }
@@ -199,10 +199,10 @@ struct InProcessAPI: InProcessServing {
         if (200..<300).contains(http.statusCode) { return publicURL.absoluteString }
         if [400, 409].contains(http.statusCode), try await existingObjectMatchesSize(publicURL, expectedSize: fileSize) { return publicURL.absoluteString }
         if http.statusCode == 413 {
-            throw AppError.message("This video is larger than In Process storage currently accepts. Try a shorter or smaller video.")
+            throw AppError.rejectedMedia("This video is larger than In Process storage currently accepts. Try a shorter or smaller video.")
         }
         if http.statusCode == 415 {
-            throw AppError.message("This video format is not accepted by In Process storage.")
+            throw AppError.rejectedMedia("This video format is not accepted by In Process storage.")
         }
         throw AppError.message("Media storage is unavailable (\(http.statusCode)). Your draft is saved. No funding is needed in this app.")
     }

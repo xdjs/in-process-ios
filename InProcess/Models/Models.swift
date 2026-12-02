@@ -2,10 +2,11 @@ import Foundation
 
 enum AppError: LocalizedError {
     case message(String)
+    case rejectedMedia(String)
     case sessionExpired
     var errorDescription: String? {
         switch self {
-        case .message(let text): text
+        case .message(let text), .rejectedMedia(let text): text
         case .sessionExpired: "Your sign-in is no longer valid. Sign in again; your draft is saved."
         }
     }
