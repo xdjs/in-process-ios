@@ -61,6 +61,7 @@ final class AppModel {
     var loadingPosts = false
     var postsError: String?
     var hasLoadedPosts = false
+    var postsRefreshToken = UUID()
     var hasMorePosts: Bool { postsPage < postsTotalPages }
 
     init(api: any InProcessServing, sessions: any SessionStoring, drafts: DraftStore, automatic: UploadCoordinator? = nil, uploadStore: UploadStore? = nil, credentialSetup: ArtistCredentialSetup? = nil, log: DevelopmentLog = .shared) {
@@ -475,6 +476,7 @@ final class AppModel {
         guard isAuthenticated, let artist = identity?.artistAddress, !loadingPosts else { return }
         if !reset && hasLoadedPosts && !hasMorePosts { return }
         let nextPage = reset ? 1 : max(1, postsPage + 1)
+        if reset { postsRefreshToken = UUID() }
         loadingPosts = true
         postsError = nil
         defer { loadingPosts = false }

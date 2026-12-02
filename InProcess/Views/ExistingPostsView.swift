@@ -116,7 +116,7 @@ struct ExistingPostsView: View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
             ForEach(Array(model.posts.enumerated()), id: \.element.id) { index, moment in
                 Button { selected = moment } label: {
-                    PostTile(moment: moment)
+                    PostTile(moment: moment, reloadToken: model.postsRefreshToken)
                 }
                 .buttonStyle(PressScaleStyle())
                 .accessibilityLabel(moment.title)
@@ -127,27 +127,93 @@ struct ExistingPostsView: View {
     }
 }
 
+private struct MomentImage<Content: View, Loading: View, Fallback: View>: View {
+    let url: URL?
+    let reloadToken: UUID
+    @ViewBuilder let content: (Image) -> Content
+    @ViewBuilder let loading: () -> Loading
+    @ViewBuilder let fallback: (@escaping () -> Void) -> Fallback
+
+    @State private var loaded: UIImage?
+    @State private var loadedURL: URL?
+    @State private var failed = false
+    @State private var retryCount = 0
+
+    var body: some View {
+        Group {
+            if let loaded, loadedURL == url {
+                content(Image(uiImage: loaded))
+            } else if failed || url == nil {
+                fallback {
+                    failed = false
+                    retryCount += 1
+                }
+            } else {
+                loading()
+            }
+        }
+        .task(id: "\(url?.absoluteString ?? "")-\(retryCount)") {
+            await fetch()
+        }
+        .onChange(of: reloadToken) { _, _ in
+            if (loaded == nil || loadedURL != url) && failed {
+                failed = false
+                retryCount += 1
+            }
+        }
+    }
+
+    private func fetch() async {
+        if loadedURL != url {
+            loaded = nil
+            loadedURL = nil
+            failed = false
+        }
+        guard loaded == nil, let url else { return }
+        if url.isFileURL {
+            if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+                loaded = image
+                loadedURL = url
+            } else {
+                failed = true
+            }
+            return
+        }
+        let delays: [Duration] = [.seconds(1), .seconds(2.5)]
+        for attempt in 0...delays.count {
+            if Task.isCancelled { return }
+            var request = URLRequest(url: url)
+            request.cachePolicy = attempt == 0 ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 30
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+               let image = UIImage(data: data) {
+                loaded = image
+                loadedURL = url
+                failed = false
+                return
+            }
+            if attempt < delays.count {
+                try? await Task.sleep(for: delays[attempt])
+            }
+        }
+        if !Task.isCancelled { failed = true }
+    }
+}
+
 private struct PostTile: View {
     let moment: TimelineResponse.Moment
+    let reloadToken: UUID
 
     var body: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let url = moment.mediaURL {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        case .failure:
-                            placeholder
-                        case .empty:
-                            Theme.line.opacity(0.45)
-                        @unknown default:
-                            placeholder
-                        }
-                    }
-                } else {
+                MomentImage(url: moment.mediaURL, reloadToken: reloadToken) { image in
+                    image.resizable().scaledToFill()
+                } loading: {
+                    Theme.line.opacity(0.45)
+                } fallback: { _ in
                     placeholder
                 }
             }
@@ -179,31 +245,39 @@ private struct PostTile: View {
 private struct ExistingPostDetail: View {
     let moment: TimelineResponse.Moment
     @Environment(\.dismiss) private var dismiss
+    @State private var reloadToken = UUID()
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let url = moment.mediaURL {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity, maxHeight: 420)
-                                    .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
-                                    .shadow(color: Theme.ink.opacity(0.12), radius: 12, y: 6)
-                            case .empty:
-                                RoundedRectangle(cornerRadius: Theme.cardRadius)
-                                    .fill(Theme.line.opacity(0.4))
-                                    .frame(height: 280)
-                                    .overlay { ProgressView().tint(Theme.ink) }
-                            case .failure:
-                                EmptyView()
-                            @unknown default:
-                                EmptyView()
+                    if moment.mediaURL != nil {
+                        MomentImage(url: moment.mediaURL, reloadToken: reloadToken) { image in
+                            image
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: 420)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
+                                .shadow(color: Theme.ink.opacity(0.12), radius: 12, y: 6)
+                        } loading: {
+                            RoundedRectangle(cornerRadius: Theme.cardRadius)
+                                .fill(Theme.line.opacity(0.4))
+                                .frame(height: 280)
+                                .overlay { ProgressView().tint(Theme.ink) }
+                        } fallback: { retry in
+                            VStack(spacing: 12) {
+                                Image(systemName: "photo")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(Theme.secondaryText)
+                                Text("Could not load image")
+                                    .font(Theme.footnote)
+                                    .foregroundStyle(Theme.secondaryText)
+                                Button("Try again", action: retry)
+                                    .buttonStyle(SecondaryButtonStyle())
                             }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 200)
+                            .themeCard()
                         }
                         .padding(.bottom, 6)
                     }
