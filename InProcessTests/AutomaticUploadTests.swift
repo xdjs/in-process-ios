@@ -895,4 +895,23 @@ import Photos
         XCTAssertEqual(api.creates, 1)
         XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1700001000")
     }
+    func testVideoResourceSelectionNeverFallsBackToOriginal() throws {
+        XCTAssertEqual(try PhotosAlbumAccess.resourceIndex(types: [.video], mediaType: .video), 0)
+        XCTAssertEqual(try PhotosAlbumAccess.resourceIndex(types: [.video, .adjustmentData, .fullSizeVideo], mediaType: .video), 2)
+        XCTAssertThrowsError(try PhotosAlbumAccess.resourceIndex(types: [.video, .adjustmentData], mediaType: .video))
+        XCTAssertThrowsError(try PhotosAlbumAccess.resourceIndex(types: [.photo], mediaType: .video))
+    }
+    func testForegroundVideoUploadPublishesVideoMetadata() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        let captured = Date(timeIntervalSince1970: 1_720_000_000)
+        library.items = [LibraryPhoto(id: "clip-1", revision: "v1", mime: "video/mp4", fileExtension: "mp4", creationDate: captured)]
+        await worker.scan()
+        worker.setForeground(true)
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(worker.record(for: "clip-1")?.status, .published)
+        XCTAssertEqual(worker.record(for: "clip-1")?.draft.isVideo, true)
+        XCTAssertEqual(worker.record(for: "clip-1")?.draft.mediaObject.hasSuffix("-video.mp4"), true)
+        XCTAssertEqual(api.creates, 1)
+        XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1720000000")
+    }
 }

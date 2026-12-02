@@ -1,5 +1,7 @@
+import AVFoundation
 import Foundation
 import ImageIO
+import UIKit
 import UniformTypeIdentifiers
 
 struct PreparedPhoto {
@@ -9,9 +11,19 @@ struct PreparedPhoto {
     var capturedAt: Date? = nil
     var alterations: [String] = []
 }
+struct PreparedVideo {
+    let fileURL: URL
+    let mime: String
+    let fileExtension: String
+    let posterJPEG: Data
+    let posterImage: UIImage
+    var capturedAt: Date? = nil
+}
 enum PhotoProcessor {
-    // A local memory safety guard, not a claimed service upload limit. Never shrink to fit.
+    // A local memory safety guard for still photos, not a claimed service upload limit. Never shrink to fit.
     static let maximumInputBytes = 100 * 1024 * 1024
+    // Matches In Process web client's 222 MiB ceiling for disk-streamed video uploads.
+    static let maximumVideoBytes = 222 * 1024 * 1024
     static func prepare(_ data: Data) throws -> Data { try inspect(data).data }
     static func format(_ identifier: String) throws -> (mime: String, ext: String) {
         switch identifier {
@@ -21,6 +33,71 @@ enum PhotoProcessor {
         case UTType.heif.identifier: return ("image/heif", "heif")
         default: throw AppError.message("This still-image format has not been verified for publication. Choose JPEG, PNG, or HEIC; the app will not silently alter it.")
         }
+    }
+    static func videoFormat(_ identifier: String) throws -> (mime: String, ext: String) {
+        switch identifier {
+        case UTType.quickTimeMovie.identifier: return ("video/quicktime", "mov")
+        case UTType.mpeg4Movie.identifier: return ("video/mp4", "mp4")
+        case "com.apple.m4v-video": return ("video/mp4", "m4v")
+        default: throw AppError.message("This video format has not been verified for publication. Choose MOV or MP4; the app will not silently convert it.")
+        }
+    }
+    static func mediaFormat(_ identifier: String) throws -> (mime: String, ext: String) {
+        if let still = try? format(identifier) { return still }
+        return try videoFormat(identifier)
+    }
+    static func inspectVideo(at fileURL: URL, uniformTypeIdentifier: String? = nil) async throws -> PreparedVideo {
+        let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0 else { throw AppError.message("This video file is empty.") }
+        guard size <= maximumVideoBytes else {
+            throw AppError.message("This video exceeds the app’s 222 MB upload limit. Try a shorter or smaller video.")
+        }
+        let identifier = uniformTypeIdentifier
+            ?? UTType(filenameExtension: fileURL.pathExtension)?.identifier
+            ?? ""
+        let format = try videoFormat(identifier)
+        let asset = AVURLAsset(url: fileURL)
+        let playable = try await asset.load(.isPlayable)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard playable, !videoTracks.isEmpty else {
+            throw AppError.message("Choose a readable video, such as MOV or MP4.")
+        }
+        let capturedAt = try? await asset.load(.creationDate)?.load(.dateValue)
+        let (posterJPEG, posterImage) = try await extractPoster(from: asset)
+        return PreparedVideo(
+            fileURL: fileURL,
+            mime: format.mime,
+            fileExtension: format.ext,
+            posterJPEG: posterJPEG,
+            posterImage: posterImage,
+            capturedAt: capturedAt
+        )
+    }
+    static func posterJPEG(forVideoAt fileURL: URL) async throws -> Data {
+        try await extractPoster(from: AVURLAsset(url: fileURL)).jpeg
+    }
+    private static func extractPoster(from asset: AVAsset) async throws -> (jpeg: Data, image: UIImage) {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1600, height: 1600)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+        let duration = (try? await asset.load(.duration)) ?? .zero
+        let targetSeconds = duration.seconds.isFinite && duration.seconds > 0.5 ? 0.5 : 0
+        let preferredTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+        let cgImage: CGImage
+        if let result = try? await generator.image(at: preferredTime) {
+            cgImage = result.image
+        } else if targetSeconds > 0, let fallback = try? await generator.image(at: .zero) {
+            cgImage = fallback.image
+        } else {
+            throw AppError.message("Could not generate a preview frame for this video.")
+        }
+        let uiImage = UIImage(cgImage: cgImage)
+        guard let jpeg = uiImage.jpegData(compressionQuality: 0.85) else {
+            throw AppError.message("Could not encode a preview frame for this video.")
+        }
+        return (jpeg, uiImage)
     }
     static func inspect(_ data: Data) throws -> PreparedPhoto {
         guard data.count <= maximumInputBytes else { throw AppError.message("This rendition exceeds the app’s 100 MB preparation safety limit. It has not been resized or uploaded.") }

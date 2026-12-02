@@ -600,9 +600,27 @@ final class UploadCoordinator {
                                 guard try store.read().records.contains(where: { $0.id == record.id && $0.status != .canceled }) else { continue }
                                 record.viaApp = true
                                 try store.save(record); refresh() // Shown as uploading before the transfer begins.
-                                let data = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.data(for: photo.id) }
-                                try Task.checkCancellation()
-                                record.draft.mediaURI = try await tracedAPI.upload(data: data, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                if photo.isVideo {
+                                    let fileURL = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.mediaFile(for: photo.id) }
+                                    defer { try? FileManager.default.removeItem(at: fileURL) }
+                                    try Task.checkCancellation()
+                                    record.draft.mediaURI = try await tracedAPI.uploadFile(at: fileURL, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                    if record.draft.posterURI == nil {
+                                        let poster: Data?
+                                        if let extracted = try? await PhotoProcessor.posterJPEG(forVideoAt: fileURL) {
+                                            poster = extracted
+                                        } else {
+                                            poster = try? await library.posterData(for: photo.id)
+                                        }
+                                        if let poster {
+                                            record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
+                                        }
+                                    }
+                                } else {
+                                    let data = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.data(for: photo.id) }
+                                    try Task.checkCancellation()
+                                    record.draft.mediaURI = try await tracedAPI.upload(data: data, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                }
                                 record.draft.stage = .uploadingMetadata
                                 try store.save(record); refresh()
                                 // Metadata and creation follow below, in this same pass.
@@ -614,9 +632,14 @@ final class UploadCoordinator {
                                 continue
                             }
                         }
+                        if record.draft.isVideo && record.draft.posterURI == nil, let assetID = record.draft.sourceAssetID,
+                           let poster = try? await library.posterData(for: assetID) {
+                            record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
+                            try store.save(record)
+                        }
                         if record.draft.metadataURI == nil {
                             record.draft.stage = .uploadingMetadata; try store.save(record)
-                            let data = try JSONEncoder().encode(MomentMetadata(draft: record.draft, mediaURI: record.draft.mediaURI!))
+                            let data = try JSONEncoder().encode(MomentMetadata(draft: record.draft, mediaURI: record.draft.mediaURI!, posterURI: record.draft.posterURI))
                             record.draft.metadataURI = try await tracedAPI.upload(data: data, object: record.draft.metadataObject, contentType: "application/json")
                             try store.save(record)
                         }

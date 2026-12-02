@@ -304,7 +304,7 @@ struct UploadStatusView: View {
             }
         }
         // The empty-state button opens the same picker as the floating add button.
-        .photosPicker(isPresented: $picking, selection: $picked, matching: .images, photoLibrary: .shared())
+        .photosPicker(isPresented: $picking, selection: $picked, matching: .any(of: [.images, .videos]), photoLibrary: .shared())
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
@@ -323,7 +323,7 @@ struct UploadStatusView: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
                 ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
                     let state = uploads.itemState(photo.id)
-                    Button { detail = photo } label: { AlbumTile(assetID: photo.id, state: state, library: uploads.library) }
+                    Button { detail = photo } label: { AlbumTile(assetID: photo.id, state: state, library: uploads.library, isVideo: photo.isVideo) }
                         .buttonStyle(.plain).accessibilityIdentifier("albumItem-\(index)")
                         .accessibilityLabel("Photo \(index + 1)").accessibilityValue(state.label)
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -378,7 +378,7 @@ struct AddToAlbumButton: View {
         .buttonStyle(PressScaleStyle()).disabled(adding)
         .accessibilityLabel(adding ? "Adding…" : "Add to In Process album").accessibilityIdentifier("addToAlbum")
         .sensoryFeedback(.impact(weight: .light), trigger: adding)
-        .photosPicker(isPresented: $picking, selection: $picked, matching: .images, photoLibrary: .shared())
+        .photosPicker(isPresented: $picking, selection: $picked, matching: .any(of: [.images, .videos]), photoLibrary: .shared())
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
@@ -406,7 +406,7 @@ struct SinglePhotoFlow: ViewModifier {
     @State private var item: PhotosPickerItem?
     func body(content: Content) -> some View {
         content
-            .photosPicker(isPresented: $picking, selection: $item, matching: .images, preferredItemEncoding: .current)
+            .photosPicker(isPresented: $picking, selection: $item, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
             .onChange(of: start) { _, requested in
                 guard requested else { return }
                 start = false; begin()
@@ -494,6 +494,7 @@ private struct AlbumTile: View {
     let assetID: String
     let state: AlbumItemState
     let library: any AlbumAccess
+    var isVideo = false
     @State private var image: UIImage?
     var body: some View {
         let pending = [.unapproved, .queued, .uploading].contains(state)
@@ -503,7 +504,18 @@ private struct AlbumTile: View {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
                         .saturation(state == .uploaded ? 1 : 0).opacity(state == .uploaded ? 1 : 0.55).transition(.opacity)
-                } else { Image(systemName: "photo").foregroundStyle(Theme.secondaryText) }
+                } else { Image(systemName: isVideo ? "video" : "photo").foregroundStyle(Theme.secondaryText) }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Theme.onInk)
+                        .frame(width: 18, height: 18)
+                        .background(Theme.ink.opacity(0.72), in: Circle())
+                        .padding(5)
+                        .accessibilityHidden(true)
+                }
             }
             .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
             // A transfer in progress shows on the photo itself, not only in its corner badge.

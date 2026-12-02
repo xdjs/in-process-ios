@@ -115,17 +115,44 @@ import UniformTypeIdentifiers
         }
     }
     func data(for assetID: String) async throws -> Data { try await Self.currentData(id: assetID) }
+    func mediaFile(for assetID: String) async throws -> URL { try await Self.currentFile(id: assetID) }
+    func posterData(for assetID: String) async throws -> Data? {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetID], options: nil).firstObject,
+              asset.mediaType == .video else { return nil }
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        options.resizeMode = .fast
+        let image: UIImage? = await withCheckedContinuation { continuation in
+            var resumed = false
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 1600, height: 1600),
+                contentMode: .aspectFit,
+                options: options
+            ) { image, info in
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                guard !degraded, !resumed else { return }
+                resumed = true
+                continuation.resume(returning: image)
+            }
+        }
+        return image?.jpegData(compressionQuality: 0.85)
+    }
     static func asset(_ id: String) throws -> PHAsset {
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { throw LibraryProblem.permission }
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { throw AppError.message("This photo is no longer available in Photos.") }
-        guard asset.mediaType == .image else { throw AppError.message("Only still photos are supported.") }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { throw AppError.message("This item is no longer available in Photos.") }
+        guard asset.mediaType == .image || asset.mediaType == .video else { throw AppError.message("Only photos and videos are supported.") }
         return asset
     }
     static func resource(_ asset: PHAsset) throws -> PHAssetResource {
         let resources = PHAssetResource.assetResources(for: asset)
-        let index = try resourceIndex(types: resources.map(\.type))
+        let index = try resourceIndex(types: resources.map(\.type), mediaType: asset.mediaType)
         let resource = resources[index]
-        _ = try PhotoProcessor.format(resource.uniformTypeIdentifier)
+        _ = asset.mediaType == .video
+            ? try PhotoProcessor.videoFormat(resource.uniformTypeIdentifier)
+            : try PhotoProcessor.format(resource.uniformTypeIdentifier)
         return resource
     }
     func photos(in album: String) async throws -> [LibraryPhoto] {
@@ -133,15 +160,19 @@ import UniformTypeIdentifiers
             guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { throw LibraryProblem.permission }
             guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject else { throw LibraryProblem.missingAlbum }
             var result: [LibraryPhoto] = []
-            var videos = 0; var other = 0; var unsupported = 0
+            var other = 0; var unsupported = 0
             PHAsset.fetchAssets(in: collection, options: Self.chronologicalFetchOptions()).enumerateObjects { asset, _, _ in
-                guard asset.mediaType == .image else {
-                    if asset.mediaType == .video { videos += 1 } else { other += 1 }; return
+                guard asset.mediaType == .image || asset.mediaType == .video else {
+                    other += 1; return
                 }
                 let resource = try? Self.resource(asset)
-                let format = resource.flatMap { try? PhotoProcessor.format($0.uniformTypeIdentifier) }
+                let format = resource.flatMap {
+                    asset.mediaType == .video
+                        ? (try? PhotoProcessor.videoFormat($0.uniformTypeIdentifier))
+                        : (try? PhotoProcessor.format($0.uniformTypeIdentifier))
+                }
                 if format == nil { unsupported += 1 }
-                // Keep unsupported stills visible in the queue; submission reports an item error.
+                // Keep unsupported items visible in the queue; submission reports an item error.
                 result.append(LibraryPhoto(id: asset.localIdentifier,
                     revision: String(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0),
                     mime: format?.mime ?? "application/octet-stream", fileExtension: format?.ext ?? "unsupported",
@@ -155,30 +186,63 @@ import UniformTypeIdentifiers
                 default: return lhs.id < rhs.id
                 }
             }
-            DevelopmentLog.shared.emit(.mediaInventory, .library, [.eligible: .number(result.count), .skippedVideo: .number(videos), .skippedOther: .number(other), .unsupported: .number(unsupported)])
+            DevelopmentLog.shared.emit(.mediaInventory, .library, [.eligible: .number(result.count), .skippedVideo: .number(0), .skippedOther: .number(other), .unsupported: .number(unsupported)])
             return result
         }
     }
     static func resourceIndex(types: [PHAssetResourceType]) throws -> Int {
+        try resourceIndex(types: types, mediaType: .image)
+    }
+    static func resourceIndex(types: [PHAssetResourceType], mediaType: PHAssetMediaType) throws -> Int {
         let edited = types.contains(.adjustmentData)
-        guard let index = types.firstIndex(of: edited ? .fullSizePhoto : .photo) else {
-            throw AppError.message("Photos has not supplied this photo’s current rendered still. Open it in Photos to finish downloading or rendering edits, then retry.")
+        switch mediaType {
+        case .image:
+            guard let index = types.firstIndex(of: edited ? .fullSizePhoto : .photo) else {
+                throw AppError.message("Photos has not supplied this photo’s current rendered still. Open it in Photos to finish downloading or rendering edits, then retry.")
+            }
+            return index
+        case .video:
+            guard let index = types.firstIndex(of: edited ? .fullSizeVideo : .video) else {
+                throw AppError.message("Photos has not supplied this video’s current rendered file. Open it in Photos to finish downloading or rendering edits, then retry.")
+            }
+            return index
+        default:
+            throw AppError.message("Only photos and videos are supported.")
         }
-        return index
     }
     static func currentData(id: String, networkAllowed: Bool = true) async throws -> Data {
         try await resourceData(resource(asset(id)), networkAllowed: networkAllowed)
     }
-    static func resourceData(_ resource: PHAssetResource, networkAllowed: Bool) async throws -> Data {
+    static func currentFile(id: String, networkAllowed: Bool = true) async throws -> URL {
+        let item = try asset(id)
+        let res = try resource(item)
+        let limit = item.mediaType == .video ? PhotoProcessor.maximumVideoBytes : PhotoProcessor.maximumInputBytes
+        return try await resourceFile(res, networkAllowed: networkAllowed, maxBytes: limit)
+    }
+    static func resourceFile(_ resource: PHAssetResource, networkAllowed: Bool, maxBytes: Int) async throws -> URL {
         return try await DevelopmentLog.shared.trace(.photoPrepare, .library) {
             let options = PHAssetResourceRequestOptions(); options.isNetworkAccessAllowed = networkAllowed
-            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            try await PHAssetResourceManager.default().writeData(for: resource, toFile: temporary, options: options)
-            try Task.checkCancellation()
-            let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= PhotoProcessor.maximumInputBytes else { throw AppError.message("This rendition exceeds the app’s preparation safety limit. It has not been resized.") }
-            return try Data(contentsOf: temporary)
+            let ext = (try? PhotoProcessor.mediaFormat(resource.uniformTypeIdentifier).ext) ?? "bin"
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                try await PHAssetResourceManager.default().writeData(for: resource, toFile: temporary, options: options)
+                try Task.checkCancellation()
+                let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= maxBytes else {
+                    try? FileManager.default.removeItem(at: temporary)
+                    let limitMB = maxBytes / (1024 * 1024)
+                    throw AppError.message("This rendition exceeds the app’s \(limitMB) MB upload limit. It has not been altered.")
+                }
+                return temporary
+            } catch {
+                try? FileManager.default.removeItem(at: temporary)
+                throw error
+            }
         }
+    }
+    static func resourceData(_ resource: PHAssetResource, networkAllowed: Bool) async throws -> Data {
+        let temporary = try await resourceFile(resource, networkAllowed: networkAllowed, maxBytes: PhotoProcessor.maximumInputBytes)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        return try Data(contentsOf: temporary)
     }
 }
