@@ -253,23 +253,29 @@ final class UploadCoordinator {
                     log.emit(.scan, .library, [.reason: .tag(.missingAlbum)], level: .error)
                     try await block("album", "The connected album is missing. Reconnect an album to resume; pending photos are saved."); return false
                 }
-                log.emit(.scan, .library, [.eligible: .number(photos.count), .album: .correlated(configuration.albumID)])
-                albumPhotos = photos
-                let ids = Set(photos.map(\.id))
+                let sortedPhotos = photos.sorted { Self.precedesChronologically($0.creationDate, $1.creationDate) }
+                log.emit(.scan, .library, [.eligible: .number(sortedPhotos.count), .album: .correlated(configuration.albumID)])
+                albumPhotos = sortedPhotos
+                let photosByID = Dictionary(sortedPhotos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 var enqueued: [(UUID, String)] = []; var removed: [UUID] = []; var deduplicated = 0
                 try store.update { state in
                     state.lastCheck = now(); state.blocker = nil
                     for key in ["auth", "permission", "album"] { state.incidents.remove(configuration.owner.lowercased() + ":" + key) }
                     for i in state.records.indices where state.records[i].automatic && state.records[i].draft.owner.lowercased() == configuration.owner.lowercased() {
-                        if state.records[i].draft.stage == .draft, let id = state.records[i].draft.sourceAssetID, !ids.contains(id) {
-                            removed.append(state.records[i].id); state.records[i].status = .canceled; state.records[i].reason = "Removed from the album before upload started."
+                        if state.records[i].draft.stage == .draft, let id = state.records[i].draft.sourceAssetID {
+                            if let photo = photosByID[id] {
+                                state.records[i].draft.capturedAt = photo.creationDate
+                            } else {
+                                removed.append(state.records[i].id); state.records[i].status = .canceled; state.records[i].reason = "Removed from the album before upload started."
+                            }
                         }
                     }
-                    for photo in photos {
+                    for photo in sortedPhotos {
                         guard !state.records.contains(where: { $0.draft.owner.lowercased() == configuration.owner.lowercased() && $0.draft.sourceAssetID == photo.id && $0.status != .canceled }) else { deduplicated += 1; continue }
                         guard configuration.uploadsAutomatically || approving.contains(photo.id) else { continue } // Waits for approval.
                         var draft = Draft(owner: configuration.owner, destination: configuration.destination)
                         draft.sourceAssetID = photo.id; draft.mediaMIME = photo.mime; draft.mediaExtension = photo.fileExtension
+                        draft.capturedAt = photo.creationDate
                         state.records.append(UploadRecord(draft: draft, automatic: true, revision: photo.revision))
                         enqueued.append((draft.id, photo.id))
                     }
@@ -483,6 +489,14 @@ final class UploadCoordinator {
     func process() async -> Bool {
         await runInvocation().progressed
     }
+    private static func precedesChronologically(_ lhs: Date?, _ rhs: Date?) -> Bool {
+        switch (lhs, rhs) {
+        case let (a?, b?): return a < b
+        case (_?, nil): return true
+        case (nil, _?): return false
+        case (nil, nil): return false
+        }
+    }
     /// `foreground` is the app's own pass: it transfers the photo itself instead of registering a Photos job, and
     /// skips photos whose transfer Photos may already hold.
     private func runInvocation(foreground: Bool = false) async -> InvocationResult {
@@ -530,7 +544,12 @@ final class UploadCoordinator {
                 let records = try store.read().records.filter {
                     $0.automatic && $0.draft.owner.lowercased() == c.owner.lowercased() && $0.status != .published && $0.status != .canceled &&
                     !($0.status == .failed && ($0.attempts >= 3 || ($0.retryAt ?? .distantPast) > now()))
-                }.sorted { ($0.status == .uncertain ? 1 : 0) < ($1.status == .uncertain ? 1 : 0) }
+                }.sorted { lhs, rhs in
+                    let lu = lhs.status == .uncertain ? 1 : 0
+                    let ru = rhs.status == .uncertain ? 1 : 0
+                    if lu != ru { return lu < ru }
+                    return Self.precedesChronologically(lhs.draft.capturedAt, rhs.draft.capturedAt)
+                }
                 log.emit(.worker, .queue, [.eligible: .number(records.count), .reason: .tag(records.isEmpty ? .noEligibleWork : .processing)])
                 for var record in records.prefix(foreground ? records.count : 8) {
                     try Task.checkCancellation()
@@ -568,6 +587,7 @@ final class UploadCoordinator {
                             }
                             if record.draft.stage == .draft {
                                 record.revision = photo.revision; record.draft.mediaMIME = photo.mime; record.draft.mediaExtension = photo.fileExtension
+                                record.draft.capturedAt = photo.creationDate
                             }
                             record.draft.stage = .uploadingPhoto; record.status = .uploading
                             if foreground {
@@ -595,7 +615,7 @@ final class UploadCoordinator {
                             record.draft.metadataURI = try await tracedAPI.upload(data: data, object: record.draft.metadataObject, contentType: "application/json")
                             try store.save(record)
                         }
-                        let request = try CreateMomentRequest(draft: record.draft, metadataURI: record.draft.metadataURI!)
+                        let request = try CreateMomentRequest(draft: record.draft, metadataURI: record.draft.metadataURI!, now: now())
                         try await tracedAPI.simulate(request, token: token())
                         try Task.checkCancellation()
                         guard let latest = try store.read().configuration, !latest.paused, latest.signedOut != true, online, latest.cellular || !expensive else { return progress }

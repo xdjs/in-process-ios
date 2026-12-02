@@ -172,6 +172,57 @@ import ImageIO
         XCTAssertTrue(accepts("image/heic", "heic"))
         XCTAssertFalse(accepts("image/heif", "heif"))
     }
+    func testSaleStartEncodesCaptureTimestampAndHandlesEdgeCases() throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        func encodedSaleStart(capturedAt: Date?) throws -> String {
+            var draft = Draft(owner: owner, destination: collection)
+            draft.capturedAt = capturedAt
+            let data = try JSONEncoder().encode(CreateMomentRequest(draft: draft, metadataURI: "https://example.invalid/metadata.json", now: now))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let token = try XCTUnwrap(object["token"] as? [String: Any])
+            let sale = try XCTUnwrap(token["salesConfig"] as? [String: String])
+            return try XCTUnwrap(sale["saleStart"])
+        }
+        XCTAssertEqual(try encodedSaleStart(capturedAt: nil), "0")
+        XCTAssertEqual(try encodedSaleStart(capturedAt: Date(timeIntervalSince1970: 1_700_000_000)), "1700000000")
+        XCTAssertEqual(try encodedSaleStart(capturedAt: Date(timeIntervalSince1970: -86_400)), "0")
+        XCTAssertEqual(try encodedSaleStart(capturedAt: Date(timeIntervalSince1970: 1_900_000_000)), "1750000000")
+    }
+    func testPhotoProcessorExtractsEXIFCaptureDateAndManualPublishUsesIt() async throws {
+        let image = try XCTUnwrap(UIImage(data: photoData())?.cgImage)
+        func jpegWithExif(_ exif: [CFString: Any]) throws -> Data {
+            let output = NSMutableData()
+            let destination = try XCTUnwrap(CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil))
+            CGImageDestinationAddImage(destination, image, [kCGImagePropertyExifDictionary: exif] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            return output as Data
+        }
+        let withOffset = try jpegWithExif([
+            kCGImagePropertyExifDateTimeOriginal: "2024:06:15 14:30:00",
+            kCGImagePropertyExifOffsetTimeOriginal: "-07:00",
+        ])
+        let inspected = try PhotoProcessor.inspect(withOffset)
+        XCTAssertEqual(inspected.capturedAt?.timeIntervalSince1970, 1_718_487_000)
+
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let noOffsetDate = PhotoProcessor.captureDate(
+            from: [kCGImagePropertyExifDictionary as String: [kCGImagePropertyExifDateTimeOriginal as String: "2024:06:15 21:30:00"]],
+            fallbackTimeZone: utc
+        )
+        XCTAssertEqual(noOffsetDate?.timeIntervalSince1970, 1_718_487_000)
+        XCTAssertNil(try PhotoProcessor.inspect(photoData()).capturedAt)
+
+        let (model, api) = try makeModel()
+        try model.acceptPhoto(withOffset)
+        XCTAssertEqual(model.draft?.capturedAt?.timeIntervalSince1970, 1_718_487_000)
+        await model.publish()
+        XCTAssertEqual(api.createdRequests.last?.token.salesConfig.saleStart, "1718487000")
+
+        let (removedModel, _) = try makeModel()
+        try removedModel.acceptPhoto(withOffset)
+        removedModel.removePhoto()
+        XCTAssertNil(removedModel.draft?.capturedAt)
+    }
 }
 
 final class MemorySessions: SessionStoring {
@@ -186,6 +237,7 @@ final class StubAPI: InProcessServing {
     var owner: String
     let collection: Destination
     var creates = 0; var uploads = 0
+    var createdRequests: [CreateMomentRequest] = []
     var failCreate = false; var failMetadataOnce = false
     var reconciled: Publication?
     init(owner: String, collection: Destination) { self.owner = owner; self.collection = collection }
@@ -201,6 +253,7 @@ final class StubAPI: InProcessServing {
     func simulate(_ request: CreateMomentRequest, token: APICredential) async throws { }
     func create(_ request: CreateMomentRequest, token: APICredential) async throws -> Publication {
         creates += 1
+        createdRequests.append(request)
         if failCreate { throw URLError(.timedOut) }
         return Publication(contractAddress: collection.address, tokenId: "7", hash: "0xtest", chainId: 8453)
     }

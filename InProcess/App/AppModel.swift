@@ -299,7 +299,9 @@ final class AppModel {
             defer { if selectionGeneration == generation { loadingPhoto = false } }
             do {
                 let data: Data
+                var assetCreationDate: Date?
                 if let id = item.itemIdentifier, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
+                    assetCreationDate = try? PhotosAlbumAccess.asset(id).creationDate
                     data = try await PhotosAlbumAccess.currentData(id: id)
                 } else {
                     guard let selected = try await item.loadTransferable(type: Data.self) else { throw AppError.message("This photo could not be downloaded. Try selecting it again.") }
@@ -309,23 +311,24 @@ final class AppModel {
                 let prepared = try await Task.detached(priority: .userInitiated) { try PhotoProcessor.prepare(data) }.value
                 try Task.checkCancellation()
                 guard generation == selectionGeneration else { return }
-                try acceptPhoto(prepared, sourceAssetID: item.itemIdentifier)
+                try acceptPhoto(prepared, sourceAssetID: item.itemIdentifier, capturedAt: assetCreationDate)
             } catch is CancellationError { /* Keep the previous selection. */ }
             catch { if generation == selectionGeneration { handle(error) } }
         }
     }
     func cancelPhotoLoad() { log.emit(.photoCancel, .library); selectionGeneration = UUID(); loadingPhoto = false }
-    func acceptPhoto(_ prepared: Data, sourceAssetID: String? = nil) throws {
+    func acceptPhoto(_ prepared: Data, sourceAssetID: String? = nil, capturedAt: Date? = nil) throws {
         try log.trace(.photoPrepare, .library) {
-            try acceptPhoto(PhotoProcessor.inspect(prepared), sourceAssetID: sourceAssetID)
+            try acceptPhoto(PhotoProcessor.inspect(prepared), sourceAssetID: sourceAssetID, capturedAt: capturedAt)
         }
     }
-    func acceptPhoto(_ inspected: PreparedPhoto, sourceAssetID: String? = nil) throws {
+    func acceptPhoto(_ inspected: PreparedPhoto, sourceAssetID: String? = nil, capturedAt: Date? = nil) throws {
         let span = log.begin(.photoPrepare, .library)
         defer { span.end(.returned, [.available: .flag(photo != nil)]) }
         guard var value = draft, ownsDraft, value.stage == .draft else { return }
         let oldURL = drafts.photoURL(value)
         value.sourceAssetID = sourceAssetID; value.mediaMIME = inspected.mime; value.mediaExtension = inspected.fileExtension
+        value.capturedAt = capturedAt ?? inspected.capturedAt
         value.alterations = inspected.alterations
         try drafts.savePhoto(inspected.data, draft: value)
         value.hasPhoto = true; try drafts.save(value)
@@ -340,7 +343,7 @@ final class AppModel {
     func removePhoto() {
         log.action(.photoRemove, .library, outcome: { [.failed: .flag(self.error != nil), .authorized: .flag(self.isAuthenticated)] }) {
             guard !isBusy, var value = draft, value.stage == .draft else { return }
-            value.hasPhoto = false; value.sourceAssetID = nil
+            value.hasPhoto = false; value.sourceAssetID = nil; value.capturedAt = nil
             do { try drafts.save(value); draft = value; photo = nil } catch { handle(error) }
         }
     }
