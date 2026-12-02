@@ -113,11 +113,19 @@ struct DraftStore {
     func savePoster(_ data: Data, draft: Draft) throws { try data.write(to: posterURL(draft), options: [.atomic, .completeFileProtection]) }
     func copyMedia(from sourceURL: URL, draft: Draft) throws {
         let destination = photoURL(draft)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
+        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString)-\(draft.photoFilename)")
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: staged)
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: staged.path)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: destination)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
         }
-        try FileManager.default.copyItem(at: sourceURL, to: destination)
-        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
     }
     func photo(_ draft: Draft) throws -> Data { try Data(contentsOf: photoURL(draft)) }
     func poster(_ draft: Draft) -> Data? { try? Data(contentsOf: posterURL(draft)) }
