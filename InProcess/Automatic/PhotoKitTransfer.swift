@@ -112,7 +112,8 @@ import Foundation
         guard let url = job.destination.url, url.host == api.storageURL.host,
               url.path.hasPrefix("/storage/v1/object/\(api.bucket)/") else { return nil }
         let name = url.lastPathComponent
-        guard name.count > 36, name.dropFirst(36).hasPrefix("-photo.") else { return nil }
+        let suffix = name.dropFirst(36)
+        guard name.count > 36, suffix.hasPrefix("-photo.") || suffix.hasPrefix("-video.") else { return nil }
         return UUID(uuidString: String(name.prefix(36)))
     }
     func events() async throws -> [TransferEvent] {
@@ -129,12 +130,18 @@ import Foundation
                 DevelopmentLog.shared.emit(.systemJob, .photokit, fields)
                 var succeeded = job.state == .succeeded
                 if !succeeded, let resource = PHAssetResource.assetResource(forUploadJob: job),
-                   let bytes = try? await PhotosAlbumAccess.resourceData(resource, networkAllowed: false),
                    let uploadURL = job.destination.url {
                     // A failed response may follow a completed write. Compare the actual
                     // job resource, never a subsequently edited asset, before recovering.
                     let publicURL = api.storageURL.appendingPathComponent("storage/v1/object/public/\(api.bucket)/\(uploadURL.lastPathComponent)")
-                    succeeded = (try? await api.existingObject(publicURL, equals: bytes)) == true
+                    if uploadURL.lastPathComponent.dropFirst(36).hasPrefix("-video."),
+                       let temp = try? await PhotosAlbumAccess.resourceFile(resource, networkAllowed: false, maxBytes: PhotoProcessor.maximumVideoBytes) {
+                        defer { try? FileManager.default.removeItem(at: temp) }
+                        let size = (try? Int64(temp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)) ?? 0
+                        succeeded = (try? await api.existingObjectMatchesSize(publicURL, expectedSize: size)) == true
+                    } else if let bytes = try? await PhotosAlbumAccess.resourceData(resource, networkAllowed: false) {
+                        succeeded = (try? await api.existingObject(publicURL, equals: bytes)) == true
+                    }
                 }
                 result.append(TransferEvent(jobID: job.localIdentifier, operation: operation,
                     succeeded: succeeded, message: job.error == nil ? nil : "Photos could not complete the transfer. Retry when connected; no Moment has been created by this transfer."))
@@ -155,8 +162,13 @@ import Foundation
             let revision = String(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0)
             guard revision == record.revision else { throw AppError.message("The photo changed after preparation. Its previous operation has been kept for checking.") }
             let resource = try PhotosAlbumAccess.resource(asset)
-            let format = try PhotoProcessor.format(resource.uniformTypeIdentifier)
-            guard format.mime == record.draft.mime else { throw AppError.message("The photo’s format changed after preparation.") }
+            let format = try PhotoProcessor.mediaFormat(resource.uniformTypeIdentifier)
+            guard format.mime == record.draft.mime else { throw AppError.message("This item’s format changed after preparation.") }
+            let limit = record.draft.isVideo ? PhotoProcessor.maximumVideoBytes : PhotoProcessor.maximumInputBytes
+            if let size = resource.dataSize, size > limit {
+                let limitMB = limit / (1024 * 1024)
+                throw AppError.message("This rendition exceeds the app’s \(limitMB) MB upload limit. It has not been altered.")
+            }
             DevelopmentLog.shared.emit(.registration, .photokit, [.operation: .id(record.id), .cellular: .flag(cellular)])
             let destination = request(for: record.draft, cellular: cellular)
             try await PHPhotoLibrary.shared().performChanges {

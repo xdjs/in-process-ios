@@ -141,7 +141,7 @@ final class UploadCoordinator {
                 if let albumID { album = albumID } else { album = try await log.trace(.albumCreate, .library) { try await library.createAlbum() } }
                 log.emit(.albumSelection, .setup, [.album: .correlated(album), .existing: .flag(albumID != nil)])
                 _ = try await library.photos(in: album)
-                try store.update { $0.configuration = AutomaticConfiguration(owner: owner, destination: destination, albumID: album, autoUpload: autoUpload); $0.blocker = nil }
+                try store.update { $0.configuration = AutomaticConfiguration(owner: owner, destination: destination, albumID: album, autoUpload: autoUpload, includesVideos: true); $0.blocker = nil }
                 log.emit(.configuration, .setup, [.configured: .flag(true)])
                 do { try log.trace(.extensionEnable, .photokit, [.cellular: .flag(true)]) { try enableTransfers(cellular: true) } }
                 catch {
@@ -272,7 +272,8 @@ final class UploadCoordinator {
                     }
                     for photo in sortedPhotos {
                         guard !state.records.contains(where: { $0.draft.owner.lowercased() == configuration.owner.lowercased() && $0.draft.sourceAssetID == photo.id && $0.status != .canceled }) else { deduplicated += 1; continue }
-                        guard configuration.uploadsAutomatically || approving.contains(photo.id) else { continue } // Waits for approval.
+                        let autoEligible = photo.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+                        guard autoEligible || approving.contains(photo.id) else { continue } // Waits for approval.
                         var draft = Draft(owner: configuration.owner, destination: configuration.destination)
                         draft.sourceAssetID = photo.id; draft.mediaMIME = photo.mime; draft.mediaExtension = photo.fileExtension
                         draft.capturedAt = photo.creationDate
@@ -315,6 +316,7 @@ final class UploadCoordinator {
             do {
                 let returned = try store.update { state -> [UUID] in
                     state.configuration?.autoUpload = automatic
+                    if automatic { state.configuration?.includesVideos = true }
                     return automatic ? [] : Self.returnToWaiting(&state, assetIDs: nil)
                 }
                 await cancelTransfers(returned)
@@ -323,18 +325,19 @@ final class UploadCoordinator {
             if automatic { startForegroundUploads() }
         }
     }
-    /// Whether an approved photo can still be taken back: automatic uploading is off and its upload has not started.
+    /// Whether an approved item can still be taken back: automatic uploading is off for its media type and its upload has not started.
     func unapprovable(_ assetID: String) -> Bool {
-        guard state.configuration?.uploadsAutomatically == false, let record = record(for: assetID) else { return false }
-        return record.status == .pending && record.draft.stage == .draft
+        guard let configuration = state.configuration, let record = record(for: assetID) else { return false }
+        let autoEligible = record.draft.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+        return !autoEligible && record.status == .pending && record.draft.stage == .draft
     }
-    /// Takes back approvals. Photos stay in the album and return to waiting.
+    /// Takes back approvals. Items stay in the album and return to waiting.
     func unapprove(_ assetIDs: [String]) async {
         return await log.action(.queueRemove, .queue, fields: [.count: .number(assetIDs.count)], outcome: { self.diagnosticState }) {
             do {
                 let returned = try store.update { state -> [UUID] in
-                    guard state.configuration?.uploadsAutomatically == false else { return [] }
-                    return Self.returnToWaiting(&state, assetIDs: Set(assetIDs))
+                    guard let configuration = state.configuration else { return [] }
+                    return Self.returnToWaiting(&state, assetIDs: Set(assetIDs), configuration: configuration)
                 }
                 await cancelTransfers(returned)
             } catch { log.emit(.queueRemove, .queue, DevelopmentLog.safeError(error), level: .error); self.error = error.localizedDescription }
@@ -343,12 +346,16 @@ final class UploadCoordinator {
     }
     /// Cancels queued uploads that have not started, for the configured account. `nil` means every such photo.
     /// Only draft-stage records qualify, so nothing that has begun transferring or may have published is touched.
-    private static func returnToWaiting(_ state: inout UploadState, assetIDs: Set<String>?) -> [UUID] {
+    private static func returnToWaiting(_ state: inout UploadState, assetIDs: Set<String>?, configuration: AutomaticConfiguration? = nil) -> [UUID] {
         guard let owner = state.configuration?.owner.lowercased() else { return [] }
         var returned: [UUID] = []
         for i in state.records.indices where state.records[i].automatic && state.records[i].draft.owner.lowercased() == owner
             && state.records[i].status == .pending && state.records[i].draft.stage == .draft {
             if let assetIDs, !assetIDs.contains(state.records[i].draft.sourceAssetID ?? "") { continue }
+            if let configuration {
+                let autoEligible = state.records[i].draft.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+                if autoEligible { continue }
+            }
             state.records[i].status = .canceled; state.records[i].reason = "Returned to waiting for approval."
             returned.append(state.records[i].id)
         }
@@ -600,11 +607,36 @@ final class UploadCoordinator {
                                 guard try store.read().records.contains(where: { $0.id == record.id && $0.status != .canceled }) else { continue }
                                 record.viaApp = true
                                 try store.save(record); refresh() // Shown as uploading before the transfer begins.
-                                let data = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.data(for: photo.id) }
-                                try Task.checkCancellation()
-                                record.draft.mediaURI = try await tracedAPI.upload(data: data, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                if photo.isVideo {
+                                    let fileURL = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.mediaFile(for: photo.id) }
+                                    defer { try? FileManager.default.removeItem(at: fileURL) }
+                                    try Task.checkCancellation()
+                                    record.draft.mediaURI = try await tracedAPI.uploadFile(at: fileURL, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                    if record.draft.posterURI == nil {
+                                        let poster: Data?
+                                        if let cached = store.loadPoster(for: record.id) {
+                                            poster = cached
+                                        } else if let extracted = try? await PhotoProcessor.posterJPEG(forVideoAt: fileURL) {
+                                            store.savePoster(extracted, for: record.id)
+                                            poster = extracted
+                                        } else if let fetched = try? await library.posterData(for: photo.id) {
+                                            store.savePoster(fetched, for: record.id)
+                                            poster = fetched
+                                        } else {
+                                            poster = nil
+                                        }
+                                        if let poster {
+                                            record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
+                                        }
+                                    }
+                                } else {
+                                    let data = try await log.trace(.photoPrepare, .library, [.operation: .id(record.id)]) { try await library.data(for: photo.id) }
+                                    try Task.checkCancellation()
+                                    record.draft.mediaURI = try await tracedAPI.upload(data: data, object: record.draft.mediaObject, contentType: record.draft.mime)
+                                }
                                 record.draft.stage = .uploadingMetadata
                                 try store.save(record); refresh()
+                                if record.draft.posterURI != nil { store.removePoster(for: record.id) }
                                 // Metadata and creation follow below, in this same pass.
                             } else {
                                 try store.save(record) // Stable object identity precedes PhotoKit registration.
@@ -614,9 +646,25 @@ final class UploadCoordinator {
                                 continue
                             }
                         }
+                        if record.draft.isVideo && record.draft.posterURI == nil {
+                            let poster: Data?
+                            if let cached = store.loadPoster(for: record.id) {
+                                poster = cached
+                            } else if let assetID = record.draft.sourceAssetID, let fetched = try? await library.posterData(for: assetID) {
+                                store.savePoster(fetched, for: record.id)
+                                poster = fetched
+                            } else {
+                                poster = nil
+                            }
+                            if let poster {
+                                record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
+                                try store.save(record)
+                                store.removePoster(for: record.id)
+                            }
+                        }
                         if record.draft.metadataURI == nil {
                             record.draft.stage = .uploadingMetadata; try store.save(record)
-                            let data = try JSONEncoder().encode(MomentMetadata(draft: record.draft, mediaURI: record.draft.mediaURI!))
+                            let data = try JSONEncoder().encode(MomentMetadata(draft: record.draft, mediaURI: record.draft.mediaURI!, posterURI: record.draft.posterURI))
                             record.draft.metadataURI = try await tracedAPI.upload(data: data, object: record.draft.metadataObject, contentType: "application/json")
                             try store.save(record)
                         }

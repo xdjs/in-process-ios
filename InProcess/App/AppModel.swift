@@ -1,8 +1,23 @@
 import SwiftUI
 import PhotosUI
 import Photos
+import UniformTypeIdentifiers
 
 enum AppRoute { case home, manual, setup, posts }
+
+struct PickedVideo: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: copy)
+            return Self(url: copy)
+        }
+    }
+}
 
 @MainActor @Observable
 final class AppModel {
@@ -202,7 +217,11 @@ final class AppModel {
                 let fresh = Draft(owner: person.artistAddress, destination: collection)
                 try drafts.save(fresh); draft = fresh
             }
-            if ownsDraft, let draft, draft.hasPhoto { photo = UIImage(data: try drafts.photo(draft)) }
+            if ownsDraft, let draft, draft.hasPhoto {
+                photo = draft.isVideo
+                    ? drafts.poster(draft).flatMap(UIImage.init)
+                    : UIImage(data: try drafts.photo(draft))
+            }
             else { photo = nil }
             if let session { await automatic?.resumeSession(session, owner: person.artistAddress) }
             if let draft, draft.stage == .published { try uploadStore?.recordManual(draft) }
@@ -317,25 +336,64 @@ final class AppModel {
             loadingPhoto = true; error = nil
             defer { if selectionGeneration == generation { loadingPhoto = false } }
             do {
-                let data: Data
-                var assetCreationDate: Date?
-                if let id = item.itemIdentifier, PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
-                    assetCreationDate = try? PhotosAlbumAccess.asset(id).creationDate
-                    data = try await PhotosAlbumAccess.currentData(id: id)
+                let authorized = PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
+                let asset = (authorized && item.itemIdentifier != nil) ? (try? PhotosAlbumAccess.asset(item.itemIdentifier!)) : nil
+                let isVideo = asset?.mediaType == .video || item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })
+                if isVideo {
+                    let tempURL: URL
+                    let videoUTI: String?
+                    if let id = item.itemIdentifier, authorized {
+                        let res = try PhotosAlbumAccess.resource(PhotosAlbumAccess.asset(id))
+                        videoUTI = res.uniformTypeIdentifier
+                        tempURL = try await PhotosAlbumAccess.currentFile(id: id)
+                    } else {
+                        guard let picked = try await item.loadTransferable(type: PickedVideo.self) else {
+                            throw AppError.message("This video could not be downloaded. Try selecting it again.")
+                        }
+                        tempURL = picked.url
+                        videoUTI = item.supportedContentTypes.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.identifier
+                    }
+                    defer { try? FileManager.default.removeItem(at: tempURL) }
+                    try Task.checkCancellation()
+                    let inspected = try await PhotoProcessor.inspectVideo(at: tempURL, uniformTypeIdentifier: videoUTI)
+                    try Task.checkCancellation()
+                    guard generation == selectionGeneration else { return }
+                    try acceptVideo(inspected, sourceAssetID: item.itemIdentifier, capturedAt: asset?.creationDate)
                 } else {
-                    guard let selected = try await item.loadTransferable(type: Data.self) else { throw AppError.message("This photo could not be downloaded. Try selecting it again.") }
-                    data = selected
+                    let data: Data
+                    let assetCreationDate = asset?.creationDate
+                    if let id = item.itemIdentifier, authorized {
+                        data = try await PhotosAlbumAccess.currentData(id: id)
+                    } else {
+                        guard let selected = try await item.loadTransferable(type: Data.self) else { throw AppError.message("This photo could not be downloaded. Try selecting it again.") }
+                        data = selected
+                    }
+                    try Task.checkCancellation()
+                    let prepared = try await Task.detached(priority: .userInitiated) { try PhotoProcessor.prepare(data) }.value
+                    try Task.checkCancellation()
+                    guard generation == selectionGeneration else { return }
+                    try acceptPhoto(prepared, sourceAssetID: item.itemIdentifier, capturedAt: assetCreationDate)
                 }
-                try Task.checkCancellation()
-                let prepared = try await Task.detached(priority: .userInitiated) { try PhotoProcessor.prepare(data) }.value
-                try Task.checkCancellation()
-                guard generation == selectionGeneration else { return }
-                try acceptPhoto(prepared, sourceAssetID: item.itemIdentifier, capturedAt: assetCreationDate)
             } catch is CancellationError { /* Keep the previous selection. */ }
             catch { if generation == selectionGeneration { handle(error) } }
         }
     }
     func cancelPhotoLoad() { log.emit(.photoCancel, .library); selectionGeneration = UUID(); loadingPhoto = false }
+    func acceptVideo(_ inspected: PreparedVideo, sourceAssetID: String? = nil, capturedAt: Date? = nil) throws {
+        let span = log.begin(.photoPrepare, .library)
+        defer { span.end(.returned, [.available: .flag(photo != nil)]) }
+        guard var value = draft, ownsDraft, value.stage == .draft else { return }
+        let oldURL = drafts.photoURL(value)
+        value.sourceAssetID = sourceAssetID; value.mediaMIME = inspected.mime; value.mediaExtension = inspected.fileExtension
+        value.capturedAt = capturedAt ?? inspected.capturedAt
+        value.alterations = nil
+        value.posterURI = nil
+        try drafts.copyMedia(from: inspected.fileURL, draft: value)
+        try drafts.savePoster(inspected.posterJPEG, draft: value)
+        value.hasPhoto = true; try drafts.save(value)
+        if oldURL != drafts.photoURL(value) { try? FileManager.default.removeItem(at: oldURL) }
+        draft = value; photo = inspected.posterImage
+    }
     func acceptPhoto(_ prepared: Data, sourceAssetID: String? = nil, capturedAt: Date? = nil) throws {
         try log.trace(.photoPrepare, .library) {
             try acceptPhoto(PhotoProcessor.inspect(prepared), sourceAssetID: sourceAssetID, capturedAt: capturedAt)
@@ -405,15 +463,24 @@ final class AppModel {
                 // All subsequent content is frozen. A retry reuses the exact same bytes and paths.
                 if value.mediaURI == nil {
                     value.stage = .uploadingPhoto; try persist(value)
-                    activity = "Uploading your photo…"
-                    value.mediaURI = try await tracedAPI.upload(data: drafts.photo(value), object: value.mediaObject, contentType: value.mime)
+                    activity = value.isVideo ? "Uploading your video…" : "Uploading your photo…"
+                    if value.isVideo {
+                        value.mediaURI = try await tracedAPI.uploadFile(at: drafts.photoURL(value), object: value.mediaObject, contentType: value.mime)
+                    } else {
+                        value.mediaURI = try await tracedAPI.upload(data: drafts.photo(value), object: value.mediaObject, contentType: value.mime)
+                    }
+                    try persist(value)
+                }
+                if value.isVideo && value.posterURI == nil, let poster = drafts.poster(value) {
+                    activity = "Uploading preview image…"
+                    value.posterURI = try await tracedAPI.upload(data: poster, object: value.posterObject, contentType: "image/jpeg")
                     try persist(value)
                 }
                 if value.metadataURI == nil {
                     value.stage = .uploadingMetadata; try persist(value)
                     activity = "Saving the details…"
                     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-                    let data = try encoder.encode(MomentMetadata(draft: value, mediaURI: value.mediaURI!))
+                    let data = try encoder.encode(MomentMetadata(draft: value, mediaURI: value.mediaURI!, posterURI: value.posterURI))
                     value.metadataURI = try await tracedAPI.upload(data: data, object: value.metadataObject, contentType: "application/json")
                     try persist(value)
                 }
@@ -440,7 +507,20 @@ final class AppModel {
                     draft?.stage = .uncertain
                     if let locked = draft { try? drafts.save(locked) }
                     self.error = "The response was interrupted. Your Moment may already be published. Check its status before doing anything else."
-                } else { handle(error) }
+                } else {
+                    if case AppError.rejectedMedia = error, var current = draft, current.mediaURI == nil, current.stage == .uploadingPhoto {
+                        current.stage = .draft
+                        try? drafts.save(current)
+                        draft = current
+                        try? uploadStore?.update { state in
+                            if let i = state.records.firstIndex(where: { $0.id == current.id && !$0.automatic }) {
+                                state.records[i].status = .canceled
+                                state.records[i].reason = "Media was rejected by storage before upload."
+                            }
+                        }
+                    }
+                    handle(error)
+                }
             }
         }
     }

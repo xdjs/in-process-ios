@@ -199,7 +199,7 @@ struct ComposeView: View {
                 Text("New Moment").font(Theme.display).tracking(-0.8)
                 Text("Publishing as \(model.identity?.displayName ?? "")").foregroundStyle(Theme.secondaryText)
             }.appear(0)
-            if let photo = model.photo { PhotoPreview(photo: photo).appear(1) }
+            if let photo = model.photo { PhotoPreview(photo: photo, isVideo: model.draft?.isVideo == true).appear(1) }
             if model.draft?.stage == .draft {
                 // Changing the photo is a minor action; keep Publish in view. Removing it leaves New Moment.
                 HStack(spacing: 18) {
@@ -244,7 +244,7 @@ struct ComposeView: View {
                 }
             }
         }
-        .photosPicker(isPresented: $showPicker, selection: $selection, matching: .images, preferredItemEncoding: .current)
+        .photosPicker(isPresented: $showPicker, selection: $selection, matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
         .task(id: selection) { await model.loadPhoto(selection) }
     }
     private func openPicker() { model.log.emit(.photoPicker, .library); showPicker = true }
@@ -259,7 +259,7 @@ struct SuccessView: View {
             Label("Published", systemImage: "checkmark.circle.fill").font(Theme.display).tracking(-0.8)
                 .symbolEffect(.bounce, value: revealed).accessibilityIdentifier("publishedHeading").appear(0)
             if let photo = model.photo {
-                PhotoPreview(photo: photo).saturation(revealed ? 1 : 0).opacity(revealed ? 1 : 0.55)
+                PhotoPreview(photo: photo, isVideo: model.draft?.isVideo == true).saturation(revealed ? 1 : 0).opacity(revealed ? 1 : 0.55)
             }
             if let title = model.draft?.title, !title.isEmpty { Text(title).font(Theme.title) }
             Text("Your Moment is on In Process. Collect price: \(Text("1 USDC").foregroundStyle(Theme.gold)).").foregroundStyle(Theme.secondaryText).appear(1)
@@ -277,12 +277,24 @@ struct SuccessView: View {
 
 struct PhotoPreview: View {
     let photo: UIImage
+    var isVideo = false
     var body: some View {
         Image(uiImage: photo).resizable().scaledToFit().frame(maxHeight: 380)
+            .overlay(alignment: .bottomTrailing) {
+                if isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Theme.onInk)
+                        .padding(8)
+                        .background(Theme.ink.opacity(0.75), in: Circle())
+                        .padding(10)
+                        .accessibilityHidden(true)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
             .shadow(color: Theme.ink.opacity(0.14), radius: 12, y: 6)
             .frame(maxWidth: .infinity)
-            .accessibilityLabel("Selected photo preview")
+            .accessibilityLabel(isVideo ? "Selected video preview" : "Selected photo preview")
     }
 }
 

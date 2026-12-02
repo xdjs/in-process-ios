@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 
 /// Authenticated read-only view of the signed-in artist's existing Moments on In Process.
@@ -218,6 +219,17 @@ private struct PostTile: View {
                 }
             }
             .background(Theme.line.opacity(0.35))
+            .overlay(alignment: .bottomTrailing) {
+                if moment.isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Theme.onInk)
+                        .frame(width: 20, height: 20)
+                        .background(Theme.ink.opacity(0.75), in: Circle())
+                        .padding(5)
+                        .accessibilityHidden(true)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.line, lineWidth: 0.5))
             .contentShape(Rectangle())
@@ -225,7 +237,7 @@ private struct PostTile: View {
 
     private var placeholder: some View {
         VStack(spacing: 6) {
-            Image(systemName: "photo")
+            Image(systemName: moment.isVideo ? "video" : "photo")
                 .font(.system(size: 18))
                 .foregroundStyle(Theme.secondaryText)
             if moment.title != "Untitled" {
@@ -251,7 +263,10 @@ private struct ExistingPostDetail: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if moment.mediaURL != nil {
+                    if let videoURL = moment.videoPlaybackURL {
+                        MomentVideoPlayer(url: videoURL)
+                            .padding(.bottom, 6)
+                    } else if moment.mediaURL != nil {
                         MomentImage(url: moment.mediaURL, reloadToken: reloadToken) { image in
                             image
                                 .resizable()
@@ -336,5 +351,36 @@ private struct ExistingPostDetail: View {
             }
         }
         .tint(Theme.ink)
+    }
+}
+
+private struct MomentVideoPlayer: View {
+    let url: URL
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        Group {
+            if let player {
+                VideoPlayer(player: player)
+            } else {
+                RoundedRectangle(cornerRadius: Theme.cardRadius)
+                    .fill(Theme.line.opacity(0.4))
+                    .overlay { ProgressView().tint(Theme.ink) }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 360)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius))
+        .shadow(color: Theme.ink.opacity(0.12), radius: 12, y: 6)
+        .accessibilityIdentifier("postDetailVideo")
+        .onAppear {
+            if player == nil {
+                player = AVPlayer(url: url)
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
     }
 }

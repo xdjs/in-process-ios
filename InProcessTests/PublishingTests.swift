@@ -325,6 +325,134 @@ import ImageIO
         XCTAssertFalse(model.hasLoadedPosts)
         XCTAssertNil(model.postsError)
     }
+
+    func testVideoFormatAcceptsVerifiedVideoTypes() throws {
+        let accepted = [
+            ("com.apple.quicktime-movie", "video/quicktime", "mov"),
+            ("public.mpeg-4", "video/mp4", "mp4"),
+            ("com.apple.m4v-video", "video/mp4", "m4v"),
+        ]
+        for (identifier, mime, ext) in accepted {
+            let format = try PhotoProcessor.videoFormat(identifier)
+            XCTAssertEqual(format.mime, mime)
+            XCTAssertEqual(format.ext, ext)
+            let media = try PhotoProcessor.mediaFormat(identifier)
+            XCTAssertEqual(media.mime, mime)
+            XCTAssertEqual(media.ext, ext)
+        }
+        let refused = ["public.jpeg", "com.compuserve.gif", "public.mp3", "com.adobe.pdf", ""]
+        for identifier in refused {
+            XCTAssertThrowsError(try PhotoProcessor.videoFormat(identifier), identifier)
+        }
+    }
+
+    func testVideoMomentMetadataUsesPosterForImageAndVideoForAnimationAndContent() throws {
+        var draft = Draft(owner: owner, destination: collection)
+        draft.title = "Studio clip"
+        draft.mediaMIME = "video/quicktime"
+        draft.mediaExtension = "mov"
+        draft.posterURI = "https://example.invalid/poster.jpg"
+        XCTAssertTrue(draft.isVideo)
+        XCTAssertTrue(draft.mediaObject.hasSuffix("-video.mov"))
+        XCTAssertTrue(draft.posterObject.hasSuffix("-poster.jpg"))
+
+        let meta = MomentMetadata(draft: draft, mediaURI: "https://example.invalid/clip.mov")
+        XCTAssertEqual(meta.image, "https://example.invalid/poster.jpg")
+        XCTAssertEqual(meta.animation_url, "https://example.invalid/clip.mov")
+        XCTAssertEqual(meta.content.mime, "video/quicktime")
+        XCTAssertEqual(meta.content.uri, "https://example.invalid/clip.mov")
+
+        draft.posterURI = nil
+        let withoutPoster = MomentMetadata(draft: draft, mediaURI: "https://example.invalid/clip.mov")
+        XCTAssertEqual(withoutPoster.image, "")
+        XCTAssertEqual(withoutPoster.animation_url, "https://example.invalid/clip.mov")
+    }
+
+    func testTimelineVideoMomentPrefersMuxPlaybackAndPosterMediaURL() throws {
+        let json = """
+        {
+          "moments": [
+            {
+              "id": "vid-1",
+              "address": "0x2222222222222222222222222222222222222222",
+              "token_id": "10",
+              "chain_id": 8453,
+              "uri": "ar://meta1",
+              "metadata": {
+                "name": "Mux Clip",
+                "image": "ar://poster1",
+                "animation_url": "ar://rawvideo1",
+                "content": { "mime": "video/mp4", "uri": "ar://rawvideo1" }
+              },
+              "video": { "provider": "mux", "playback_id": "muxPlay123", "aspect_ratio": "16:9" }
+            },
+            {
+              "id": "vid-2",
+              "address": "0x2222222222222222222222222222222222222222",
+              "token_id": "11",
+              "chain_id": 8453,
+              "uri": "ar://meta2",
+              "metadata": {
+                "name": "Preparing Clip",
+                "animation_url": "ar://rawvideo2",
+                "content": { "mime": "video/quicktime", "uri": "ar://rawvideo2" }
+              }
+            }
+          ],
+          "pagination": { "page": 1, "limit": 24, "total_pages": 1 }
+        }
+        """
+        let response = try JSONDecoder().decode(TimelineResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.moments.count, 2)
+
+        let muxMoment = response.moments[0]
+        XCTAssertTrue(muxMoment.isVideo)
+        XCTAssertEqual(muxMoment.videoPlaybackURL?.absoluteString, "https://stream.mux.com/muxPlay123.m3u8")
+        XCTAssertEqual(muxMoment.mediaURL?.absoluteString, "https://arweave.net/poster1")
+
+        let preparingMoment = response.moments[1]
+        XCTAssertTrue(preparingMoment.isVideo)
+        XCTAssertEqual(preparingMoment.videoPlaybackURL?.absoluteString, "https://arweave.net/rawvideo2")
+        // Video without a poster image must not return the raw video URL as a still image URL.
+        XCTAssertNil(preparingMoment.mediaURL)
+    }
+
+    func testManualVideoPublishStreamsFileAndUploadsPoster() async throws {
+        let (model, api) = try makeModel()
+
+        let tempVideo = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mov")
+        try Data("synthetic-video-bytes".utf8).write(to: tempVideo)
+        defer { try? FileManager.default.removeItem(at: tempVideo) }
+
+        let posterBytes = photoData()
+        let posterImage = try XCTUnwrap(UIImage(data: posterBytes))
+        let captured = Date(timeIntervalSince1970: 1_710_000_000)
+        let inspected = PreparedVideo(
+            fileURL: tempVideo,
+            mime: "video/quicktime",
+            fileExtension: "mov",
+            posterJPEG: posterBytes,
+            posterImage: posterImage,
+            capturedAt: captured
+        )
+        try model.acceptVideo(inspected, sourceAssetID: "video-asset-1")
+        XCTAssertEqual(model.draft?.isVideo, true)
+        XCTAssertEqual(model.draft?.capturedAt, captured)
+        XCTAssertNotNil(model.photo)
+
+        await model.publish()
+        XCTAssertEqual(model.draft?.stage, PublishStage.published)
+        XCTAssertEqual(api.creates, 1)
+        XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1710000000")
+        XCTAssertEqual(api.uploadedObjects.map(\.contentType), ["video/quicktime", "image/jpeg", "application/json"])
+        let metadataJSON = try XCTUnwrap(api.uploadedObjects.last?.data)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: metadataJSON) as? [String: Any])
+        XCTAssertTrue((decoded["image"] as? String)?.hasSuffix("-poster.jpg") == true)
+        XCTAssertTrue((decoded["animation_url"] as? String)?.hasSuffix("-video.mov") == true)
+        let content = try XCTUnwrap(decoded["content"] as? [String: String])
+        XCTAssertEqual(content["mime"], "video/quicktime")
+        XCTAssertTrue(content["uri"]?.hasSuffix("-video.mov") == true)
+    }
 }
 
 final class MemorySessions: SessionStoring {
@@ -339,6 +467,7 @@ final class StubAPI: InProcessServing {
     var owner: String
     let collection: Destination
     var creates = 0; var uploads = 0
+    var uploadedObjects: [(object: String, contentType: String, data: Data)] = []
     var createdRequests: [CreateMomentRequest] = []
     var failCreate = false; var failMetadataOnce = false
     var reconciled: Publication?
@@ -349,6 +478,7 @@ final class StubAPI: InProcessServing {
     func destination(token: APICredential) async throws -> Destination { collection }
     func upload(data: Data, object: String, contentType: String) async throws -> String {
         uploads += 1
+        uploadedObjects.append((object, contentType, data))
         if contentType == "application/json" && failMetadataOnce { failMetadataOnce = false; throw URLError(.notConnectedToInternet) }
         return "https://example.invalid/\(object)"
     }

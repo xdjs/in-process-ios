@@ -895,4 +895,43 @@ import Photos
         XCTAssertEqual(api.creates, 1)
         XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1700001000")
     }
+    func testVideoResourceSelectionNeverFallsBackToOriginal() throws {
+        XCTAssertEqual(try PhotosAlbumAccess.resourceIndex(types: [.video], mediaType: .video), 0)
+        XCTAssertEqual(try PhotosAlbumAccess.resourceIndex(types: [.video, .adjustmentData, .fullSizeVideo], mediaType: .video), 2)
+        XCTAssertThrowsError(try PhotosAlbumAccess.resourceIndex(types: [.video, .adjustmentData], mediaType: .video))
+        XCTAssertThrowsError(try PhotosAlbumAccess.resourceIndex(types: [.photo], mediaType: .video))
+    }
+    func testForegroundVideoUploadPublishesVideoMetadata() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        try worker.store.update { $0.configuration?.includesVideos = true }
+        let captured = Date(timeIntervalSince1970: 1_720_000_000)
+        library.items = [LibraryPhoto(id: "clip-1", revision: "v1", mime: "video/mp4", fileExtension: "mp4", creationDate: captured)]
+        await worker.scan()
+        worker.setForeground(true)
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(worker.record(for: "clip-1")?.status, .published)
+        XCTAssertEqual(worker.record(for: "clip-1")?.draft.isVideo, true)
+        XCTAssertEqual(worker.record(for: "clip-1")?.draft.mediaObject.hasSuffix("-video.mp4"), true)
+        XCTAssertEqual(api.creates, 1)
+        XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1720000000")
+    }
+    func testLegacyPhotoConsentDoesNotAutoPublishPreExistingVideos() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        // Simulate a configuration saved before video support existed (includesVideos == nil).
+        try worker.store.update { $0.configuration?.includesVideos = nil }
+        library.items = [
+            LibraryPhoto(id: "existing-vid", revision: "v1", mime: "video/quicktime", fileExtension: "mov", creationDate: Date(timeIntervalSince1970: 1_720_000_000)),
+            LibraryPhoto(id: "existing-pic", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: Date(timeIntervalSince1970: 1_720_000_010)),
+        ]
+        await worker.scan()
+        XCTAssertNil(worker.record(for: "existing-vid"))
+        XCTAssertEqual(worker.itemState("existing-vid"), .unapproved)
+        XCTAssertNotNil(worker.record(for: "existing-pic"))
+        // Explicit approval queues the video.
+        worker.setForeground(true)
+        await worker.approve(["existing-vid"])
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(worker.record(for: "existing-vid")?.status, .published)
+        XCTAssertEqual(api.creates, 2)
+    }
 }

@@ -9,6 +9,7 @@ struct LibraryPhoto: Equatable {
     let mime: String
     let fileExtension: String
     var creationDate: Date? = nil
+    var isVideo: Bool { mime.hasPrefix("video/") }
 }
 enum LibraryProblem: Error { case permission, missingAlbum }
 enum PhotosAccessStatus: String {
@@ -29,7 +30,11 @@ struct AutomaticConfiguration: Codable, Equatable {
     /// Whether photos added to the album are queued without asking. Missing in configurations saved before
     /// this setting existed, which always uploaded automatically.
     var autoUpload: Bool?
+    /// Whether the user has consented to automatic video uploads. Missing in configurations saved before
+    /// video support existed, so pre-existing album videos wait for explicit approval after an upgrade.
+    var includesVideos: Bool?
     var uploadsAutomatically: Bool { autoUpload ?? true }
+    var autoUploadsVideos: Bool { uploadsAutomatically && includesVideos == true }
 }
 enum QueueStatus: String, Codable { case pending, uploading, published, failed, canceled, uncertain }
 struct UploadRecord: Codable, Identifiable {
@@ -88,6 +93,12 @@ struct UploadStore {
         return try UploadStore(directory: root.appendingPathComponent("Uploads", isDirectory: true))
     }
     func lease() throws -> UploadLease? { try UploadLease(url: directory.appendingPathComponent("worker.lock")) }
+    func posterURL(for id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString.lowercased())-poster.jpg") }
+    func loadPoster(for id: UUID) -> Data? { try? Data(contentsOf: posterURL(for: id)) }
+    func savePoster(_ data: Data, for id: UUID) {
+        try? data.write(to: posterURL(for: id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    func removePoster(for id: UUID) { try? FileManager.default.removeItem(at: posterURL(for: id)) }
     func update<T>(_ body: (inout UploadState) throws -> T) throws -> T {
         guard let lock = try UploadLease(url: directory.appendingPathComponent("state.lock"), blocking: true) else {
             throw AppError.message("Could not lock saved uploads.")
@@ -145,8 +156,10 @@ struct UploadStore {
     func add(_ assetIDs: [String], to album: String) async throws
     /// Takes photos out of the album only. The photos stay in the library.
     func remove(_ assetIDs: [String], from album: String) async throws
-    /// The same bytes Photos would upload for this photo: its current full-size edited still, or the original when unedited.
+    /// The same bytes Photos would upload for this item: its current full-size edited rendition, or the original when unedited.
     func data(for assetID: String) async throws -> Data
+    func mediaFile(for assetID: String) async throws -> URL
+    func posterData(for assetID: String) async throws -> Data?
     func thumbnail(for assetID: String, side: CGFloat) async -> UIImage?
     /// Fixtures supply generated identifiers here so tests never open the system photo picker. Nil means use the picker.
     var fixtureSelection: (() -> [String])? { get }
@@ -156,6 +169,13 @@ extension AlbumAccess {
     var fixtureSelection: (() -> [String])? { nil }
     /// Fixtures and tests have no real library; history rows fall back to a placeholder.
     func thumbnail(for assetID: String, side: CGFloat) async -> UIImage? { nil }
+    func mediaFile(for assetID: String) async throws -> URL {
+        let bytes = try await data(for: assetID)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try bytes.write(to: url, options: [.atomic])
+        return url
+    }
+    func posterData(for assetID: String) async throws -> Data? { nil }
 }
 @MainActor protocol UploadNotifying {
     func authorizationStatus() async -> NotificationAccessStatus

@@ -108,12 +108,32 @@ struct DraftStore {
         try JSONEncoder().encode(draft).write(to: manifest, options: [.atomic, .completeFileProtection])
     }
     func photoURL(_ draft: Draft) -> URL { directory.appendingPathComponent(draft.photoFilename) }
+    func posterURL(_ draft: Draft) -> URL { directory.appendingPathComponent(draft.posterFilename) }
     func savePhoto(_ data: Data, draft: Draft) throws { try data.write(to: photoURL(draft), options: [.atomic, .completeFileProtection]) }
+    func savePoster(_ data: Data, draft: Draft) throws { try data.write(to: posterURL(draft), options: [.atomic, .completeFileProtection]) }
+    func copyMedia(from sourceURL: URL, draft: Draft) throws {
+        let destination = photoURL(draft)
+        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString)-\(draft.photoFilename)")
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: staged)
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: staged.path)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: destination)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
+    }
     func photo(_ draft: Draft) throws -> Data { try Data(contentsOf: photoURL(draft)) }
+    func poster(_ draft: Draft) -> Data? { try? Data(contentsOf: posterURL(draft)) }
     func remove(_ draft: Draft) throws {
         // Remove the manifest first. Never erase an uncertain operation.
         guard !draft.stage.mayHavePublished || draft.stage == .published else { throw AppError.message("Check publication status before starting another Moment.") }
         if FileManager.default.fileExists(atPath: manifest.path) { try FileManager.default.removeItem(at: manifest) }
         try? FileManager.default.removeItem(at: photoURL(draft))
+        try? FileManager.default.removeItem(at: posterURL(draft))
     }
 }

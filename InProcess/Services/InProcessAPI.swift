@@ -9,6 +9,7 @@ protocol InProcessServing {
     func identity(token: APICredential) async throws -> Identity
     func destination(token: APICredential) async throws -> Destination
     func upload(data: Data, object: String, contentType: String) async throws -> String
+    func uploadFile(at fileURL: URL, object: String, contentType: String) async throws -> String
     func simulate(_ request: CreateMomentRequest, token: APICredential) async throws
     func create(_ request: CreateMomentRequest, token: APICredential) async throws -> Publication
     func reconcile(_ draft: Draft, token: APICredential) async throws -> Publication?
@@ -20,6 +21,9 @@ extension InProcessServing {
     func revokeArtistKey(id: String, token: APICredential) async throws { throw CredentialSetupError.retry }
     func createArtistKey(name: String, bootstrap: APICredential) async throws -> String {
         throw AppError.message("This service cannot create a sign-in key.")
+    }
+    func uploadFile(at fileURL: URL, object: String, contentType: String) async throws -> String {
+        try await upload(data: try Data(contentsOf: fileURL), object: object, contentType: contentType)
     }
     func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
         TimelineResponse(moments: [], pagination: .init(page: page, limit: limit, total_pages: 0))
@@ -171,7 +175,60 @@ struct InProcessAPI: InProcessServing {
         guard let http = response as? HTTPURLResponse else { throw AppError.message("The upload response was interrupted. Your draft is saved.") }
         if (200..<300).contains(http.statusCode) { return publicURL.absoluteString }
         if [400, 409].contains(http.statusCode), try await existingObject(publicURL, equals: data) { return publicURL.absoluteString }
-        throw AppError.message("Photo storage is unavailable (\(http.statusCode)). Your draft is saved. No funding is needed in this app.")
+        if http.statusCode == 413 {
+            throw AppError.rejectedMedia("This file is larger than In Process storage currently accepts. Try a shorter or smaller file.")
+        }
+        if http.statusCode == 415 {
+            throw AppError.rejectedMedia("This media format is not accepted by In Process storage.")
+        }
+        throw AppError.message("Media storage is unavailable (\(http.statusCode)). Your draft is saved. No funding is needed in this app.")
+    }
+    func uploadFile(at fileURL: URL, object: String, contentType: String) async throws -> String {
+        let publicURL = storageURL.appendingPathComponent("storage/v1/object/public/\(bucket)/\(object)")
+        let fileSize = try Int64(fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        if try await existingObjectMatchesSize(publicURL, expectedSize: fileSize) { return publicURL.absoluteString }
+        var request = URLRequest(url: storageURL.appendingPathComponent("storage/v1/object/\(bucket)/\(object)"))
+        restrictNetwork(&request)
+        request.httpMethod = "POST"; request.timeoutInterval = 300
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue(storageKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(storageKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("false", forHTTPHeaderField: "x-upsert")
+        let (_, response) = try await loggedUpload(for: request, fromFile: fileURL, stage: .mediaUpload)
+        guard let http = response as? HTTPURLResponse else { throw AppError.message("The upload response was interrupted. Your draft is saved.") }
+        if (200..<300).contains(http.statusCode) { return publicURL.absoluteString }
+        if [400, 409].contains(http.statusCode), try await existingObjectMatchesSize(publicURL, expectedSize: fileSize) { return publicURL.absoluteString }
+        if http.statusCode == 413 {
+            throw AppError.rejectedMedia("This video is larger than In Process storage currently accepts. Try a shorter or smaller video.")
+        }
+        if http.statusCode == 415 {
+            throw AppError.rejectedMedia("This video format is not accepted by In Process storage.")
+        }
+        throw AppError.message("Media storage is unavailable (\(http.statusCode)). Your draft is saved. No funding is needed in this app.")
+    }
+    func existingObjectMatchesSize(_ url: URL, expectedSize: Int64) async throws -> Bool {
+        var request = URLRequest(url: url); restrictNetwork(&request)
+        request.httpMethod = "HEAD"; request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (_, response) = try await loggedData(for: request, stage: .objectReadback)
+        guard let http = response as? HTTPURLResponse else { throw AppError.message("Could not check the saved upload.") }
+        if http.statusCode == 200 {
+            let remoteSize = http.expectedContentLength
+            guard remoteSize < 0 || remoteSize == expectedSize else {
+                throw AppError.message("The saved upload does not match this draft. Publication has been stopped.")
+            }
+            return true
+        }
+        if http.statusCode == 404 || http.statusCode == 400 { return false }
+        throw AppError.message("Could not check media storage (\(http.statusCode)). Try again later.")
+    }
+    func loggedUpload(for request: URLRequest, fromFile fileURL: URL, stage: LogTag) async throws -> (Data, URLResponse) {
+        let span = DevelopmentLog.shared.begin(.network, .network, [.stage: .tag(stage), .cellular: .flag(request.allowsCellularAccess)])
+        do {
+            let result = try await session.upload(for: request, fromFile: fileURL)
+            let status = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
+            span.end((200..<300).contains(status) ? .succeeded : .failed, [.httpStatus: .number(status), .stage: .tag(stage)])
+            return result
+        } catch { span.fail(error); throw error }
     }
     func existingObject(_ url: URL, equals expected: Data) async throws -> Bool {
         var request = URLRequest(url: url); restrictNetwork(&request); request.cachePolicy = .reloadIgnoringLocalCacheData

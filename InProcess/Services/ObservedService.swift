@@ -34,6 +34,12 @@ struct ObservedService: InProcessServing {
             try await base.upload(data: data, object: object, contentType: contentType)
         }
     }
+    func uploadFile(at fileURL: URL, object: String, contentType: String) async throws -> String {
+        try await log.trace(.serviceStage, .network, [.stage: .tag(.mediaUpload),
+            .operation: UUID(uuidString: String(object.prefix(36))).map(LogValue.id) ?? .tag(.unknown)]) {
+            try await base.uploadFile(at: fileURL, object: object, contentType: contentType)
+        }
+    }
     func simulate(_ request: CreateMomentRequest, token: APICredential) async throws {
         try await log.trace(.serviceStage, .network, [.stage: .tag(.momentSimulate)]) { try await base.simulate(request, token: token) }
     }

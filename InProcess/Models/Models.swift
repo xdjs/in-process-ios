@@ -2,10 +2,11 @@ import Foundation
 
 enum AppError: LocalizedError {
     case message(String)
+    case rejectedMedia(String)
     case sessionExpired
     var errorDescription: String? {
         switch self {
-        case .message(let text): text
+        case .message(let text), .rejectedMedia(let text): text
         case .sessionExpired: "Your sign-in is no longer valid. Sign in again; your draft is saved."
         }
     }
@@ -92,6 +93,7 @@ struct Draft: Codable, Equatable {
     var hasPhoto = false
     var stage: PublishStage = .draft
     var mediaURI: String?
+    var posterURI: String?
     var metadataURI: String?
     var result: Publication?
     var createdAt = Date()
@@ -102,8 +104,11 @@ struct Draft: Codable, Equatable {
     var capturedAt: Date?
     var alterations: [String]?
     var mime: String { mediaMIME ?? "image/jpeg" }
+    var isVideo: Bool { mime.hasPrefix("video/") }
     var photoFilename: String { "\(id.uuidString).\(mediaExtension ?? "jpg")" }
-    var mediaObject: String { "\(id.uuidString.lowercased())-photo.\(mediaExtension ?? "jpg")" }
+    var posterFilename: String { "\(id.uuidString)-poster.jpg" }
+    var mediaObject: String { "\(id.uuidString.lowercased())-\(isVideo ? "video" : "photo").\(mediaExtension ?? "jpg")" }
+    var posterObject: String { "\(id.uuidString.lowercased())-poster.jpg" }
     var metadataObject: String { "\(id.uuidString.lowercased())-metadata.json" }
 }
 
@@ -115,10 +120,10 @@ struct MomentMetadata: Encodable {
     let external_url = ""
     let content: Content
     struct Content: Encodable { let mime: String; let uri: String }
-    init(draft: Draft, mediaURI: String) {
+    init(draft: Draft, mediaURI: String, posterURI: String? = nil) {
         name = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        image = mediaURI
+        image = posterURI ?? draft.posterURI ?? (draft.isVideo ? "" : mediaURI)
         animation_url = mediaURI
         content = Content(mime: draft.mime, uri: mediaURI)
     }
@@ -215,6 +220,15 @@ struct TimelineResponse: Decodable, Equatable {
             }
         }
 
+        struct VideoPlayback: Decodable, Equatable {
+            let provider: String?
+            let playback_id: String?
+            let aspect_ratio: String?
+            init(provider: String? = nil, playback_id: String? = nil, aspect_ratio: String? = nil) {
+                self.provider = provider; self.playback_id = playback_id; self.aspect_ratio = aspect_ratio
+            }
+        }
+
         let momentID: String?
         let address: String
         let token_id: String
@@ -224,10 +238,11 @@ struct TimelineResponse: Decodable, Equatable {
         let creator: Creator?
         let collection: CollectionInfo?
         let metadata: Metadata?
+        let video: VideoPlayback?
 
         enum CodingKeys: String, CodingKey {
             case momentID = "id"
-            case address, token_id, chain_id, uri, created_at, creator, collection, metadata
+            case address, token_id, chain_id, uri, created_at, creator, collection, metadata, video
         }
 
         init(
@@ -239,11 +254,13 @@ struct TimelineResponse: Decodable, Equatable {
             created_at: String? = nil,
             creator: Creator? = nil,
             collection: CollectionInfo? = nil,
-            metadata: Metadata? = nil
+            metadata: Metadata? = nil,
+            video: VideoPlayback? = nil
         ) {
             self.momentID = momentID; self.address = address; self.token_id = token_id
             self.chain_id = chain_id; self.uri = uri; self.created_at = created_at
             self.creator = creator; self.collection = collection; self.metadata = metadata
+            self.video = video
         }
 
         var id: String { momentID ?? "\(chain_id):\(address.lowercased()):\(token_id)" }
@@ -263,10 +280,24 @@ struct TimelineResponse: Decodable, Equatable {
             return trimmed.isEmpty ? nil : trimmed
         }
 
+        var isVideo: Bool {
+            if let mime = metadata?.content?.mime?.lowercased(), mime.hasPrefix("video/") { return true }
+            if let playbackID = video?.playback_id?.trimmingCharacters(in: .whitespacesAndNewlines), !playbackID.isEmpty { return true }
+            return false
+        }
+
+        var videoPlaybackURL: URL? {
+            if let playbackID = video?.playback_id?.trimmingCharacters(in: .whitespacesAndNewlines), !playbackID.isEmpty {
+                return URL(string: "https://stream.mux.com/\(playbackID).m3u8")
+            }
+            guard isVideo else { return nil }
+            return Self.resolvedURL(metadata?.animation_url) ?? Self.resolvedURL(metadata?.content?.uri)
+        }
+
         var mediaURL: URL? {
-            Self.resolvedURL(metadata?.image)
-                ?? Self.resolvedURL(metadata?.content?.uri)
-                ?? Self.resolvedURL(metadata?.animation_url)
+            if let image = Self.resolvedURL(metadata?.image) { return image }
+            guard !isVideo else { return nil }
+            return Self.resolvedURL(metadata?.content?.uri) ?? Self.resolvedURL(metadata?.animation_url)
         }
 
         var publishedDate: Date? {
