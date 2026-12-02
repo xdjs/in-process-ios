@@ -8,6 +8,7 @@ struct LibraryPhoto: Equatable {
     let revision: String
     let mime: String
     let fileExtension: String
+    var creationDate: Date? = nil
 }
 enum LibraryProblem: Error { case permission, missingAlbum }
 enum PhotosAccessStatus: String {

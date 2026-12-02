@@ -6,6 +6,7 @@ struct PreparedPhoto {
     let data: Data
     let mime: String
     let fileExtension: String
+    var capturedAt: Date? = nil
     var alterations: [String] = []
 }
 enum PhotoProcessor {
@@ -25,12 +26,36 @@ enum PhotoProcessor {
         guard data.count <= maximumInputBytes else { throw AppError.message("This rendition exceeds the app’s 100 MB preparation safety limit. It has not been resized or uploaded.") }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) == 1,
               let type = CGImageSourceGetType(source) as String?,
-              CGImageSourceCopyPropertiesAtIndex(source, 0, nil) != nil else {
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
             throw AppError.message("Choose a readable single still photo, such as JPEG, HEIC, or PNG.")
         }
         let format = try format(type)
         // Orientation and all embedded metadata are part of the unchanged resource.
-        return PreparedPhoto(data: data, mime: format.mime, fileExtension: format.ext)
+        return PreparedPhoto(data: data, mime: format.mime, fileExtension: format.ext, capturedAt: captureDate(from: properties))
+    }
+    static func captureDate(from properties: [String: Any], fallbackTimeZone: TimeZone = .current) -> Date? {
+        let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+        let candidates: [(String?, String?)] = [
+            (exif?[kCGImagePropertyExifDateTimeOriginal as String] as? String, exif?[kCGImagePropertyExifOffsetTimeOriginal as String] as? String),
+            (exif?[kCGImagePropertyExifDateTimeDigitized as String] as? String, exif?[kCGImagePropertyExifOffsetTimeDigitized as String] as? String),
+            (tiff?[kCGImagePropertyTIFFDateTime as String] as? String, exif?[kCGImagePropertyExifOffsetTime as String] as? String),
+        ]
+        for (rawDate, rawOffset) in candidates {
+            guard let dateString = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !dateString.isEmpty, !dateString.hasPrefix("0000") else { continue }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            if let offset = rawOffset?.trimmingCharacters(in: .whitespacesAndNewlines), !offset.isEmpty {
+                formatter.dateFormat = "yyyy:MM:dd HH:mm:ssXXXXX"
+                if let parsed = formatter.date(from: dateString + offset) { return parsed }
+            }
+            formatter.timeZone = fallbackTimeZone
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            if let parsed = formatter.date(from: dateString) { return parsed }
+        }
+        return nil
     }
     /// Only a caller with a verified incompatibility may request conversion. No
     /// current service requirement invokes this; unknown support is never enough.

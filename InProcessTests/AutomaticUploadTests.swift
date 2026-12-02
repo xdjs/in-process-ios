@@ -838,4 +838,61 @@ import Photos
         XCTAssertEqual(worker.record(for: "b")?.status, .pending)
         XCTAssertEqual(api.creates, 1)
     }
+    func testChronologicalScanForegroundDrainAndSaleStartOrdering() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_700_000_300)
+        let future = time.addingTimeInterval(86_400)
+        // Return items out of chronological order from the library.
+        library.items = [
+            LibraryPhoto(id: "newest", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: t3),
+            LibraryPhoto(id: "undated", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: nil),
+            LibraryPhoto(id: "oldest", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: t1),
+            LibraryPhoto(id: "future", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: future),
+            LibraryPhoto(id: "middle", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: t2),
+        ]
+        await worker.scan()
+        XCTAssertEqual(worker.albumPhotos.map(\.id), ["oldest", "middle", "newest", "future", "undated"])
+
+        worker.setForeground(true)
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(api.creates, 5)
+        XCTAssertEqual(api.createdRequests.map(\.token.salesConfig.saleStart), [
+            "1700000100", "1700000200", "1700000300", "1900000000", "0",
+        ])
+    }
+    func testExistingDraftRecordBackfillsCapturedAtOnNextScan() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_500)
+        library.items = [LibraryPhoto(id: "legacy", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: nil)]
+        await worker.scan()
+        XCTAssertNil(worker.record(for: "legacy")?.draft.capturedAt)
+        library.items = [LibraryPhoto(id: "legacy", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: t1)]
+        await worker.scan()
+        XCTAssertEqual(worker.record(for: "legacy")?.draft.capturedAt, t1)
+        worker.setForeground(true)
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(api.createdRequests.last?.token.salesConfig.saleStart, "1700000500")
+    }
+    func testBackgroundWorkCapPrioritizesReadyPublicationsAheadOfOlderPendingTransfers() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        let newerDate = Date(timeIntervalSince1970: 1_700_001_000)
+        library.items = [LibraryPhoto(id: "ready-newer", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: newerDate)]
+        await worker.scan()
+        try worker.store.update { state in
+            state.records[0].draft.mediaURI = "https://example.invalid/ready-newer.jpg"
+            state.records[0].draft.stage = .uploadingMetadata
+            state.records[0].status = .uploading
+        }
+        let olderPhotos = (1...8).map { i in
+            LibraryPhoto(id: "older-\(i)", revision: "v1", mime: "image/jpeg", fileExtension: "jpg",
+                         creationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)))
+        }
+        library.items = olderPhotos + library.items
+        _ = await worker.process()
+        XCTAssertEqual(worker.record(for: "ready-newer")?.status, .published)
+        XCTAssertEqual(api.creates, 1)
+        XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1700001000")
+    }
 }

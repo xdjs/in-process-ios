@@ -79,13 +79,29 @@ import UniformTypeIdentifiers
             return identifier
         }
     }
+    private static func chronologicalFetchOptions() -> PHFetchOptions {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        return options
+    }
     func add(_ assetIDs: [String], to album: String) async throws {
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { throw LibraryProblem.permission }
         guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject else { throw LibraryProblem.missingAlbum }
-        let assets = PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: nil)
-        guard assets.count > 0 else { return }
+        var assets: [PHAsset] = []
+        PHAsset.fetchAssets(withLocalIdentifiers: assetIDs, options: Self.chronologicalFetchOptions()).enumerateObjects { asset, _, _ in
+            assets.append(asset)
+        }
+        guard !assets.isEmpty else { return }
+        assets.sort { lhs, rhs in
+            switch (lhs.creationDate, rhs.creationDate) {
+            case let (a?, b?) where a != b: return a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.localIdentifier < rhs.localIdentifier
+            }
+        }
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetCollectionChangeRequest(for: collection)?.addAssets(assets)
+            PHAssetCollectionChangeRequest(for: collection)?.addAssets(assets as NSArray)
         }
     }
     func remove(_ assetIDs: [String], from album: String) async throws {
@@ -118,7 +134,7 @@ import UniformTypeIdentifiers
             guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject else { throw LibraryProblem.missingAlbum }
             var result: [LibraryPhoto] = []
             var videos = 0; var other = 0; var unsupported = 0
-            PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in
+            PHAsset.fetchAssets(in: collection, options: Self.chronologicalFetchOptions()).enumerateObjects { asset, _, _ in
                 guard asset.mediaType == .image else {
                     if asset.mediaType == .video { videos += 1 } else { other += 1 }; return
                 }
@@ -128,7 +144,16 @@ import UniformTypeIdentifiers
                 // Keep unsupported stills visible in the queue; submission reports an item error.
                 result.append(LibraryPhoto(id: asset.localIdentifier,
                     revision: String(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0),
-                    mime: format?.mime ?? "application/octet-stream", fileExtension: format?.ext ?? "unsupported"))
+                    mime: format?.mime ?? "application/octet-stream", fileExtension: format?.ext ?? "unsupported",
+                    creationDate: asset.creationDate))
+            }
+            result.sort { lhs, rhs in
+                switch (lhs.creationDate, rhs.creationDate) {
+                case let (a?, b?) where a != b: return a < b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return lhs.id < rhs.id
+                }
             }
             DevelopmentLog.shared.emit(.mediaInventory, .library, [.eligible: .number(result.count), .skippedVideo: .number(videos), .skippedOther: .number(other), .unsupported: .number(unsupported)])
             return result

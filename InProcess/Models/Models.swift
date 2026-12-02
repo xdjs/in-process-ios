@@ -99,6 +99,7 @@ struct Draft: Codable, Equatable {
     var sourceAssetID: String?
     var mediaMIME: String?
     var mediaExtension: String?
+    var capturedAt: Date?
     var alterations: [String]?
     var mime: String { mediaMIME ?? "image/jpeg" }
     var photoFilename: String { "\(id.uuidString).\(mediaExtension ?? "jpg")" }
@@ -129,12 +130,12 @@ struct CreateMomentRequest: Encodable {
         let tokenMetadataURI: String
         let createReferral = "0x0000000000000000000000000000000000000000"
         let mintToCreatorCount = 1
-        let salesConfig = SalesConfig()
+        let salesConfig: SalesConfig
     }
     struct SalesConfig: Encodable {
         let type = "erc20Mint"
         let pricePerToken = "1000000"
-        let saleStart = "0"
+        let saleStart: String
         let saleEnd = "18446744073709551615"
         let currency = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
     }
@@ -142,13 +143,22 @@ struct CreateMomentRequest: Encodable {
     let contract: Contract
     let token: Token
     let chainId = 8453
-    init(draft: Draft, metadataURI: String) throws {
+    init(draft: Draft, metadataURI: String, now: Date = Date()) throws {
         guard draft.destination.chain_id == 8453, Self.isAddress(draft.owner), Self.isAddress(draft.destination.address) else {
             throw AppError.message("This version supports existing collections on Base. Check your default collection on In Process.")
         }
         account = draft.owner
         contract = Contract(address: draft.destination.address)
-        token = Token(tokenMetadataURI: metadataURI)
+        token = Token(tokenMetadataURI: metadataURI, salesConfig: SalesConfig(saleStart: Self.saleStart(for: draft.capturedAt, now: now)))
+    }
+    /// Uses the photo's capture time as Unix seconds so In Process orders the timeline chronologically
+    /// (`released_at` derives from `saleStart` when nonzero). Missing or pre-1970 dates fall back to
+    /// `"0"` (onchain mint time); future dates clamp to `now` so collecting is never delayed.
+    static func saleStart(for capturedAt: Date?, now: Date = Date()) -> String {
+        guard let capturedAt else { return "0" }
+        let seconds = Int64(min(capturedAt, now).timeIntervalSince1970)
+        guard seconds > 0 else { return "0" }
+        return String(seconds)
     }
     static func isAddress(_ value: String) -> Bool { value.range(of: "^0x[0-9a-fA-F]{40}$", options: .regularExpression) != nil }
 }
