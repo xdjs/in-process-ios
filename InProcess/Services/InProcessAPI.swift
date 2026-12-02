@@ -224,7 +224,9 @@ struct InProcessAPI: InProcessServing {
             .init(name: "limit", value: String(limit)),
             .init(name: "page", value: String(page)),
         ]
-        let data = try await send(request("timeline", token: token, query: query), stage: .timeline)
+        var req = request("timeline", token: token, query: query)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let data = try await send(req, stage: .timeline)
         return try JSONDecoder().decode(TimelineResponse.self, from: data)
     }
 }

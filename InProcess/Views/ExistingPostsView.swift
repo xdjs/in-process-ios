@@ -3,6 +3,7 @@ import SwiftUI
 /// Authenticated read-only view of the signed-in artist's existing Moments on In Process.
 struct ExistingPostsView: View {
     @Bindable var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selected: TimelineResponse.Moment?
 
     private var profileURL: URL? {
@@ -99,8 +100,11 @@ struct ExistingPostsView: View {
             }
         }
         .task {
-            if !model.hasLoadedPosts && !model.loadingPosts {
-                await model.loadPosts(reset: true)
+            await model.loadPosts(reset: true)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await model.loadPosts(reset: true) }
             }
         }
         .sheet(item: $selected) { moment in

@@ -493,6 +493,10 @@ final class AppModel {
             postsPage = response.pagination.page ?? nextPage
             postsTotalPages = response.pagination.total_pages
             hasLoadedPosts = true
+        } catch is CancellationError {
+            return
+        } catch let error as URLError where error.code == .cancelled {
+            return
         } catch AppError.sessionExpired {
             handle(AppError.sessionExpired)
         } catch {
