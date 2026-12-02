@@ -408,7 +408,7 @@ final class AutomaticUploadUITests: XCTestCase {
     }
     private func assertSignInOnly(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertFalse(app.staticTexts["uploadStatus"].exists, file: file, line: line)
-        for id in ["openUploadStatus", "home", "manualEntry", "automaticSetup", "choosePhoto", "allowPhotos", "enableAutomatic", "retrySetup", "uploadSettings", "addToAlbum", "addFirstPhotos", "albumItem-0", "signOut"] {
+        for id in ["openUploadStatus", "home", "manualEntry", "automaticSetup", "existingPosts", "choosePhoto", "allowPhotos", "enableAutomatic", "retrySetup", "uploadSettings", "addToAlbum", "addFirstPhotos", "albumItem-0", "signOut"] {
             XCTAssertFalse(app.buttons[id].exists, "Unauthenticated navigation: \(id)", file: file, line: line)
         }
         XCTAssertFalse(app.staticTexts["configSession"].exists, file: file, line: line)
@@ -558,5 +558,42 @@ final class AutomaticUploadUITests: XCTestCase {
         app.buttons["retryAccount"].tap()
         XCTAssertTrue(app.staticTexts["uploadStatus"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["automaticSetup"].exists) // The welcome screen offers setup only when nothing is connected.
+    }
+    func testViewExistingPostsGridDetailPaginationAndReturnHome() {
+        let app = app("existingPosts")
+        XCTAssertTrue(app.buttons["existingPosts"].waitForExistence(timeout: 5))
+        app.buttons["existingPosts"].tap()
+        XCTAssertTrue(app.buttons["postItem-0"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["postItem-2"].exists)
+        XCTAssertFalse(app.buttons["postItem-3"].exists)
+        attach(app, name: "Existing posts grid")
+
+        reveal(app.buttons["loadMorePosts"], in: app)
+        app.buttons["loadMorePosts"].tap()
+        XCTAssertTrue(app.buttons["postItem-3"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["loadMorePosts"].exists)
+
+        app.buttons["postItem-0"].tap()
+        XCTAssertTrue(app.staticTexts["postDetailTitle"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["postDetailTitle"].label, "Morning studio light")
+        XCTAssertEqual(app.staticTexts["postDetailDescription"].label, "Oil study on linen before coffee.")
+        XCTAssertTrue(app.links["viewPostOnInProcess"].exists)
+        attach(app, name: "Existing post detail")
+
+        app.buttons["closePostDetail"].tap()
+        XCTAssertTrue(app.buttons["home"].waitForExistence(timeout: 5))
+        app.buttons["home"].tap()
+        XCTAssertTrue(app.staticTexts["uploadStatus"].waitForExistence(timeout: 5))
+    }
+    func testViewExistingPostsEmptyAndErrorStates() {
+        let emptyApp = app("setup")
+        XCTAssertTrue(emptyApp.buttons["existingPosts"].waitForExistence(timeout: 5))
+        emptyApp.buttons["existingPosts"].tap()
+        XCTAssertTrue(emptyApp.otherElements["emptyPosts"].waitForExistence(timeout: 5) || emptyApp.staticTexts["No posts yet"].waitForExistence(timeout: 5))
+
+        let errorApp = app("existingPostsError")
+        XCTAssertTrue(errorApp.buttons["existingPosts"].waitForExistence(timeout: 5))
+        errorApp.buttons["existingPosts"].tap()
+        XCTAssertTrue(errorApp.buttons["retryPosts"].waitForExistence(timeout: 5))
     }
 }

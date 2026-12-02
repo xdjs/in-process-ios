@@ -2,7 +2,7 @@ import SwiftUI
 import PhotosUI
 import Photos
 
-enum AppRoute { case home, manual, setup }
+enum AppRoute { case home, manual, setup, posts }
 
 @MainActor @Observable
 final class AppModel {
@@ -22,7 +22,17 @@ final class AppModel {
     var credentialValidationMode = false
     var credentialValidationStatus: String?
     #endif
-    var route: AppRoute = .home { didSet { log.emit(.navigation, .app, [.stage: .tag(route == .home ? .home : route == .manual ? .manual : .setup), .authorized: .flag(isAuthenticated)]) } }
+    var route: AppRoute = .home {
+        didSet {
+            let tag: LogTag = switch route {
+            case .home: .home
+            case .manual: .manual
+            case .setup: .setup
+            case .posts: .posts
+            }
+            log.emit(.navigation, .app, [.stage: .tag(tag), .authorized: .flag(isAuthenticated)])
+        }
+    }
     var connectivity: UploadConnectivity?
     var email = ""
     var code = ""
@@ -45,6 +55,14 @@ final class AppModel {
     var restoringSession: Bool { !didRestore || isRestoring }
     var loadingPhoto = false
     private var selectionGeneration = UUID()
+    var posts: [TimelineResponse.Moment] = []
+    var postsPage = 0
+    var postsTotalPages = 0
+    var loadingPosts = false
+    var postsError: String?
+    var hasLoadedPosts = false
+    var postsRefreshToken = UUID()
+    var hasMorePosts: Bool { postsPage < postsTotalPages }
 
     init(api: any InProcessServing, sessions: any SessionStoring, drafts: DraftStore, automatic: UploadCoordinator? = nil, uploadStore: UploadStore? = nil, credentialSetup: ArtistCredentialSetup? = nil, log: DevelopmentLog = .shared) {
         self.log = log
@@ -220,6 +238,7 @@ final class AppModel {
             defer {
                 session = nil; identity = nil; destination = nil; photo = nil; code = ""; codeSent = false
                 bootstrapSession = nil; needsCredentialRetry = false; mayReplaceCredential = false; route = .home
+                clearPosts()
                 credentialSetup?.discardMemory()
             }
             do {
@@ -449,6 +468,44 @@ final class AppModel {
             } catch { handle(error) }
         }
     }
+    func clearPosts() {
+        posts = []; postsPage = 0; postsTotalPages = 0; loadingPosts = false; postsError = nil; hasLoadedPosts = false
+    }
+
+    func loadPosts(reset: Bool = false) async {
+        guard isAuthenticated, let artist = identity?.artistAddress, !loadingPosts else { return }
+        if !reset && hasLoadedPosts && !hasMorePosts { return }
+        let nextPage = reset ? 1 : max(1, postsPage + 1)
+        if reset { postsRefreshToken = UUID() }
+        loadingPosts = true
+        postsError = nil
+        defer { loadingPosts = false }
+        do {
+            let token = try activeToken()
+            let response = try await tracedAPI.timeline(artist: artist, page: nextPage, limit: 24, token: token)
+            guard identity?.artistAddress.lowercased() == artist.lowercased(), isAuthenticated else { return }
+            if reset {
+                posts = response.moments
+            } else {
+                var seen = Set(posts.map(\.id))
+                for moment in response.moments where seen.insert(moment.id).inserted {
+                    posts.append(moment)
+                }
+            }
+            postsPage = response.pagination.page ?? nextPage
+            postsTotalPages = response.pagination.total_pages
+            hasLoadedPosts = true
+        } catch is CancellationError {
+            return
+        } catch let error as URLError where error.code == .cancelled {
+            return
+        } catch AppError.sessionExpired {
+            handle(AppError.sessionExpired)
+        } catch {
+            postsError = (error as? LocalizedError)?.errorDescription ?? "Could not load your In Process posts. Try again."
+        }
+    }
+
     private func handle(_ problem: Error) {
         log.emit(.authGate, .auth, DevelopmentLog.safeError(problem), level: .error)
         if case AppError.sessionExpired = problem {
@@ -456,6 +513,7 @@ final class AppModel {
             cancelPhotoLoad()
             session = nil; identity = nil; destination = nil; photo = nil; code = ""; codeSent = false
             route = .home
+            clearPosts()
             Task { await automatic?.scan() }
         }
         error = (problem as? LocalizedError)?.errorDescription ?? "The connection was interrupted. Try again when you’re online. Your draft is saved."

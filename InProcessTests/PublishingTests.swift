@@ -223,6 +223,108 @@ import ImageIO
         removedModel.removePhoto()
         XCTAssertNil(removedModel.draft?.capturedAt)
     }
+
+    func testTimelineResponseDecodingAndURLResolution() throws {
+        let json = """
+        {
+          "status": "success",
+          "moments": [
+            {
+              "id": "moment-uuid-1",
+              "address": "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d",
+              "token_id": "42",
+              "chain_id": 8453,
+              "uri": "ar://meta-tx",
+              "created_at": "2026-10-29T17:11:27.539297+00:00",
+              "creator": { "address": "0x1111111111111111111111111111111111111111", "username": "artist" },
+              "collection": { "name": "Studio Notes" },
+              "metadata": {
+                "name": "Morning study",
+                "description": "Oil on linen",
+                "image": "ar://image-tx-id"
+              }
+            },
+            {
+              "address": "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d",
+              "token_id": "41",
+              "chain_id": 84532,
+              "uri": "ipfs://meta-cid",
+              "created_at": "2026-10-28T12:00:00Z",
+              "metadata": {
+                "name": "   ",
+                "content": { "uri": "ipfs://bafy123", "mime": "image/jpeg" }
+              }
+            }
+          ],
+          "pagination": { "page": 1, "limit": 24, "total_pages": 3 }
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(TimelineResponse.self, from: json)
+        XCTAssertEqual(decoded.moments.count, 2)
+        XCTAssertEqual(decoded.pagination.total_pages, 3)
+
+        let first = decoded.moments[0]
+        XCTAssertEqual(first.id, "moment-uuid-1")
+        XCTAssertEqual(first.title, "Morning study")
+        XCTAssertEqual(first.detailDescription, "Oil on linen")
+        XCTAssertEqual(first.collectionName, "Studio Notes")
+        XCTAssertEqual(first.mediaURL?.absoluteString, "https://arweave.net/image-tx-id")
+        XCTAssertNotNil(first.publishedDate)
+        XCTAssertEqual(first.websiteURL?.absoluteString, "https://inprocess.world/collect/base:0x599e831da71bd2b8d0f52a2a3831844c6c0c016d/42")
+
+        let second = decoded.moments[1]
+        XCTAssertEqual(second.id, "84532:0x599e831da71bd2b8d0f52a2a3831844c6c0c016d:41")
+        XCTAssertEqual(second.title, "Untitled")
+        XCTAssertNil(second.detailDescription)
+        XCTAssertEqual(second.mediaURL?.absoluteString, "https://ipfs.decentralized-content.com/ipfs/bafy123")
+        XCTAssertNotNil(second.publishedDate)
+        XCTAssertEqual(second.websiteURL?.absoluteString, "https://inprocess.world/collect/bsep:0x599e831da71bd2b8d0f52a2a3831844c6c0c016d/41")
+
+        for (chainID, prefix) in [(1, "eth"), (10, "oeth"), (424, "pgn"), (8453, "base"), (42161, "arb"), (81457, "blast"), (84532, "bsep"), (7777777, "zora")] {
+            let moment = TimelineResponse.Moment(address: "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d", token_id: "9", chain_id: chainID, uri: "ar://chain")
+            XCTAssertEqual(moment.websiteURL?.absoluteString, "https://inprocess.world/collect/\(prefix):0x599e831da71bd2b8d0f52a2a3831844c6c0c016d/9")
+        }
+
+        let unknownChainMoment = TimelineResponse.Moment(address: "0x599e831da71bd2b8d0f52a2a3831844c6c0c016d", token_id: "9", chain_id: 999999, uri: "ar://other")
+        XCTAssertNil(unknownChainMoment.websiteURL)
+    }
+
+    func testLoadPostsPaginatesDeduplicatesRefreshesAndClearsOnSignOut() async throws {
+        let (model, api) = try makeModel()
+        let m1 = TimelineResponse.Moment(momentID: "m1", address: collection.address, token_id: "3", uri: "https://example.invalid/3", metadata: .init(name: "Third"))
+        let m2 = TimelineResponse.Moment(momentID: "m2", address: collection.address, token_id: "2", uri: "https://example.invalid/2", metadata: .init(name: "Second"))
+        let m3 = TimelineResponse.Moment(momentID: "m3", address: collection.address, token_id: "1", uri: "https://example.invalid/1", metadata: .init(name: "First"))
+        api.timelinePages = [1: [m1, m2], 2: [m2, m3]]
+        api.timelineTotalPages = 2
+
+        await model.loadPosts(reset: true)
+        XCTAssertEqual(model.posts.map(\.id), ["m1", "m2"])
+        XCTAssertTrue(model.hasLoadedPosts)
+        XCTAssertTrue(model.hasMorePosts)
+        XCTAssertEqual(api.timelineRequests.count, 1)
+        XCTAssertEqual(api.timelineRequests.first?.artist, owner)
+        XCTAssertEqual(api.timelineRequests.first?.page, 1)
+
+        await model.loadPosts(reset: false)
+        XCTAssertEqual(model.posts.map(\.id), ["m1", "m2", "m3"])
+        XCTAssertFalse(model.hasMorePosts)
+
+        // Calling loadPosts(reset: false) when no more pages exist is a no-op.
+        await model.loadPosts(reset: false)
+        XCTAssertEqual(api.timelineRequests.count, 2)
+
+        // Error preserves existing posts and records postsError.
+        api.failTimeline = true
+        await model.loadPosts(reset: true)
+        XCTAssertNotNil(model.postsError)
+        XCTAssertEqual(model.posts.map(\.id), ["m1", "m2", "m3"])
+
+        // Sign out clears posts state.
+        model.signOut()
+        XCTAssertTrue(model.posts.isEmpty)
+        XCTAssertFalse(model.hasLoadedPosts)
+        XCTAssertNil(model.postsError)
+    }
 }
 
 final class MemorySessions: SessionStoring {
@@ -258,4 +360,13 @@ final class StubAPI: InProcessServing {
         return Publication(contractAddress: collection.address, tokenId: "7", hash: "0xtest", chainId: 8453)
     }
     func reconcile(_ draft: Draft, token: APICredential) async throws -> Publication? { reconciled }
+    var timelinePages: [Int: [TimelineResponse.Moment]] = [:]
+    var timelineTotalPages = 0
+    var failTimeline = false
+    var timelineRequests: [(artist: String, page: Int, limit: Int)] = []
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
+        timelineRequests.append((artist, page, limit))
+        if failTimeline { throw AppError.message("Timeline unavailable.") }
+        return TimelineResponse(moments: timelinePages[page] ?? [], pagination: .init(page: page, limit: limit, total_pages: timelineTotalPages))
+    }
 }
