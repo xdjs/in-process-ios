@@ -512,6 +512,12 @@ final class AppModel {
                         current.stage = .draft
                         try? drafts.save(current)
                         draft = current
+                        try? uploadStore?.update { state in
+                            if let i = state.records.firstIndex(where: { $0.id == current.id && !$0.automatic }) {
+                                state.records[i].status = .canceled
+                                state.records[i].reason = "Media was rejected by storage before upload."
+                            }
+                        }
                     }
                     handle(error)
                 }
