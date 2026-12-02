@@ -93,6 +93,12 @@ struct UploadStore {
         return try UploadStore(directory: root.appendingPathComponent("Uploads", isDirectory: true))
     }
     func lease() throws -> UploadLease? { try UploadLease(url: directory.appendingPathComponent("worker.lock")) }
+    func posterURL(for id: UUID) -> URL { directory.appendingPathComponent("\(id.uuidString.lowercased())-poster.jpg") }
+    func loadPoster(for id: UUID) -> Data? { try? Data(contentsOf: posterURL(for: id)) }
+    func savePoster(_ data: Data, for id: UUID) {
+        try? data.write(to: posterURL(for: id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    func removePoster(for id: UUID) { try? FileManager.default.removeItem(at: posterURL(for: id)) }
     func update<T>(_ body: (inout UploadState) throws -> T) throws -> T {
         guard let lock = try UploadLease(url: directory.appendingPathComponent("state.lock"), blocking: true) else {
             throw AppError.message("Could not lock saved uploads.")

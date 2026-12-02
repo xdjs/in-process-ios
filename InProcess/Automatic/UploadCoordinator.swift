@@ -609,10 +609,16 @@ final class UploadCoordinator {
                                     record.draft.mediaURI = try await tracedAPI.uploadFile(at: fileURL, object: record.draft.mediaObject, contentType: record.draft.mime)
                                     if record.draft.posterURI == nil {
                                         let poster: Data?
-                                        if let extracted = try? await PhotoProcessor.posterJPEG(forVideoAt: fileURL) {
+                                        if let cached = store.loadPoster(for: record.id) {
+                                            poster = cached
+                                        } else if let extracted = try? await PhotoProcessor.posterJPEG(forVideoAt: fileURL) {
+                                            store.savePoster(extracted, for: record.id)
                                             poster = extracted
+                                        } else if let fetched = try? await library.posterData(for: photo.id) {
+                                            store.savePoster(fetched, for: record.id)
+                                            poster = fetched
                                         } else {
-                                            poster = try? await library.posterData(for: photo.id)
+                                            poster = nil
                                         }
                                         if let poster {
                                             record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
@@ -625,6 +631,7 @@ final class UploadCoordinator {
                                 }
                                 record.draft.stage = .uploadingMetadata
                                 try store.save(record); refresh()
+                                if record.draft.posterURI != nil { store.removePoster(for: record.id) }
                                 // Metadata and creation follow below, in this same pass.
                             } else {
                                 try store.save(record) // Stable object identity precedes PhotoKit registration.
@@ -634,10 +641,21 @@ final class UploadCoordinator {
                                 continue
                             }
                         }
-                        if record.draft.isVideo && record.draft.posterURI == nil, let assetID = record.draft.sourceAssetID,
-                           let poster = try? await library.posterData(for: assetID) {
-                            record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
-                            try store.save(record)
+                        if record.draft.isVideo && record.draft.posterURI == nil {
+                            let poster: Data?
+                            if let cached = store.loadPoster(for: record.id) {
+                                poster = cached
+                            } else if let assetID = record.draft.sourceAssetID, let fetched = try? await library.posterData(for: assetID) {
+                                store.savePoster(fetched, for: record.id)
+                                poster = fetched
+                            } else {
+                                poster = nil
+                            }
+                            if let poster {
+                                record.draft.posterURI = try await tracedAPI.upload(data: poster, object: record.draft.posterObject, contentType: "image/jpeg")
+                                try store.save(record)
+                                store.removePoster(for: record.id)
+                            }
                         }
                         if record.draft.metadataURI == nil {
                             record.draft.stage = .uploadingMetadata; try store.save(record)
