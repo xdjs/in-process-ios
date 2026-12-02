@@ -20,6 +20,8 @@ struct RootView: View {
                     else if !model.isAuthenticated { SignInView(model: model) }
                     else if let automatic = model.automatic, model.route == .home {
                         UploadStatusView(model: model, uploads: automatic)
+                    } else if model.route == .posts {
+                        ExistingPostsView(model: model)
                     } else if model.route == .setup, let automatic = model.automatic {
                         AutomaticSetupView(model: model, uploads: automatic)
                     } else if !model.ownsDraft {
@@ -48,7 +50,13 @@ struct RootView: View {
                     AddToAlbumButton(uploads: automatic).padding(.bottom, 12).transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             }
-            .refreshable { if albumHome, let automatic = model.automatic { await automatic.scan(); await automatic.refreshConfiguration() } }
+            .refreshable {
+                if model.route == .posts {
+                    await model.loadPosts(reset: true)
+                } else if albumHome, let automatic = model.automatic {
+                    await automatic.scan(); await automatic.refreshConfiguration()
+                }
+            }
             .background(Theme.paper)
             .toolbarBackground(Theme.paper, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
             .navigationTitle("in•process")
@@ -67,6 +75,12 @@ struct RootView: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { showSettings = true } label: { Image(systemName: "gearshape") }
                             .accessibilityLabel("Configuration").accessibilityIdentifier("uploadSettings")
+                    }
+                }
+                if model.isAuthenticated && model.route == .home {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { withAnimation(.easeInOut(duration: 0.25)) { model.route = .posts } } label: { Image(systemName: "square.grid.2x2") }
+                            .accessibilityLabel("Your posts").accessibilityIdentifier("existingPosts")
                     }
                 }
                 // Sign out lives in Configuration. Without upload storage there is no Configuration, so it stays here.

@@ -187,16 +187,120 @@ struct Publication: Codable, Equatable {
     }
 }
 
-struct TimelineResponse: Decodable {
-    struct Moment: Decodable {
+struct TimelineResponse: Decodable, Equatable {
+    struct Moment: Decodable, Identifiable, Equatable {
+        struct Creator: Decodable, Equatable {
+            let address: String
+            let username: String?
+            init(address: String, username: String? = nil) {
+                self.address = address; self.username = username
+            }
+        }
+        struct CollectionInfo: Decodable, Equatable {
+            let name: String?
+        }
+        struct Content: Decodable, Equatable {
+            let uri: String?
+            let mime: String?
+        }
+        struct Metadata: Decodable, Equatable {
+            let name: String?
+            let description: String?
+            let image: String?
+            let animation_url: String?
+            let content: Content?
+            init(name: String? = nil, description: String? = nil, image: String? = nil, animation_url: String? = nil, content: Content? = nil) {
+                self.name = name; self.description = description; self.image = image
+                self.animation_url = animation_url; self.content = content
+            }
+        }
+
+        let momentID: String?
         let address: String
         let token_id: String
         let chain_id: Int
         let uri: String
+        let created_at: String?
         let creator: Creator?
-        struct Creator: Decodable { let address: String }
+        let collection: CollectionInfo?
+        let metadata: Metadata?
+
+        enum CodingKeys: String, CodingKey {
+            case momentID = "id"
+            case address, token_id, chain_id, uri, created_at, creator, collection, metadata
+        }
+
+        init(
+            momentID: String? = nil,
+            address: String,
+            token_id: String,
+            chain_id: Int = 8453,
+            uri: String,
+            created_at: String? = nil,
+            creator: Creator? = nil,
+            collection: CollectionInfo? = nil,
+            metadata: Metadata? = nil
+        ) {
+            self.momentID = momentID; self.address = address; self.token_id = token_id
+            self.chain_id = chain_id; self.uri = uri; self.created_at = created_at
+            self.creator = creator; self.collection = collection; self.metadata = metadata
+        }
+
+        var id: String { momentID ?? "\(chain_id):\(address.lowercased()):\(token_id)" }
+
+        var title: String {
+            let trimmed = metadata?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "Untitled" : trimmed
+        }
+
+        var detailDescription: String? {
+            let trimmed = metadata?.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        var collectionName: String? {
+            let trimmed = collection?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        var mediaURL: URL? {
+            Self.resolvedURL(metadata?.image)
+                ?? Self.resolvedURL(metadata?.content?.uri)
+                ?? Self.resolvedURL(metadata?.animation_url)
+        }
+
+        var publishedDate: Date? {
+            guard let created_at else { return nil }
+            let withFractional = ISO8601DateFormatter()
+            withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = withFractional.date(from: created_at) { return date }
+            return ISO8601DateFormatter().date(from: created_at)
+        }
+
+        var websiteURL: URL? {
+            let chain = chain_id == 84532 ? "bsep" : "base"
+            return URL(string: "https://inprocess.world/collect/\(chain):\(address)/\(token_id)")
+        }
+
+        static func resolvedURL(_ raw: String?) -> URL? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            if raw.hasPrefix("https://") || raw.hasPrefix("http://") { return URL(string: raw) }
+            if raw.hasPrefix("ar://") { return URL(string: "https://arweave.net/\(raw.dropFirst(5))") }
+            if raw.hasPrefix("ipfs://") { return URL(string: "https://ipfs.decentralized-content.com/ipfs/\(raw.dropFirst(7))") }
+            #if DEBUG
+            if raw.hasPrefix("file://") { return URL(string: raw) }
+            #endif
+            return nil
+        }
     }
-    struct Pagination: Decodable { let total_pages: Int }
+    struct Pagination: Decodable, Equatable {
+        let page: Int?
+        let limit: Int?
+        let total_pages: Int
+        init(page: Int? = nil, limit: Int? = nil, total_pages: Int) {
+            self.page = page; self.limit = limit; self.total_pages = total_pages
+        }
+    }
     let moments: [Moment]
     let pagination: Pagination
 }

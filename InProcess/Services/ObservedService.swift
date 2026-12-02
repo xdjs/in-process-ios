@@ -47,4 +47,9 @@ struct ObservedService: InProcessServing {
             return result
         }
     }
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
+        try await log.trace(.serviceStage, .network, [.stage: .tag(.timeline)]) {
+            try await base.timeline(artist: artist, page: page, limit: limit, token: token)
+        }
+    }
 }

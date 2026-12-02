@@ -207,6 +207,14 @@ final class MemoryCredentialVault: CredentialVault {
         return Publication(contractAddress: PublishUITestService.collection.address, tokenId: String(creates), hash: "0xfixture", chainId: 8453)
     }
     func reconcile(_ draft: Draft, token: APICredential) async throws -> Publication? { nil }
+    var timelinePages: [Int: [TimelineResponse.Moment]] = [:]
+    var timelineTotalPages = 0
+    var failTimeline = false
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
+        if failTimeline { throw AppError.message("Fixture timeline unavailable.") }
+        let moments = timelinePages[page] ?? []
+        return TimelineResponse(moments: moments, pagination: .init(page: page, limit: limit, total_pages: timelineTotalPages))
+    }
 }
 @MainActor enum AutomaticUIFixture {
     static func makeModel() throws -> AppModel {
@@ -301,10 +309,50 @@ final class MemoryCredentialVault: CredentialVault {
             model.didRestore = true; model.session = saved; model.identity = PublishUITestService.person; model.destination = PublishUITestService.collection
             model.draft = Draft(owner: PublishUITestService.person.artistAddress, destination: PublishUITestService.collection)
         }
+        if scenario == "existingPosts" {
+            let mediaDir = directory.appendingPathComponent("posts-media", isDirectory: true)
+            try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+            let swatches: [(String, String, String, String, UIColor)] = [
+                ("101", "Morning studio light", "Oil study on linen before coffee.", "2026-11-28T09:15:00Z", UIColor(red: 0.72, green: 0.56, blue: 0.32, alpha: 1)),
+                ("100", "Ceramic glaze test", "Reduction firing sample #4.", "2026-11-25T16:40:00Z", UIColor(red: 0.34, green: 0.45, blue: 0.48, alpha: 1)),
+                ("99", "Charcoal sketch", "Five-minute gesture study.", "2026-11-21T11:05:00Z", UIColor(red: 0.25, green: 0.22, blue: 0.18, alpha: 1)),
+                ("98", "Paper collage", "Found scraps from the flat file.", "2026-11-18T14:30:00Z", UIColor(red: 0.65, green: 0.36, blue: 0.28, alpha: 1)),
+            ]
+            func makeMoment(_ spec: (String, String, String, String, UIColor)) throws -> TimelineResponse.Moment {
+                let fileURL = mediaDir.appendingPathComponent("moment-\(spec.0).png")
+                let renderer = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 240))
+                let data = renderer.pngData { context in
+                    spec.4.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: 240, height: 240))
+                    UIColor.white.withAlphaComponent(0.22).setFill()
+                    context.fill(CGRect(x: 36, y: 36, width: 168, height: 168))
+                }
+                try data.write(to: fileURL)
+                return TimelineResponse.Moment(
+                    momentID: "fixture-moment-\(spec.0)",
+                    address: PublishUITestService.collection.address,
+                    token_id: spec.0,
+                    chain_id: 8453,
+                    uri: "https://fixture.example.invalid/meta/\(spec.0).json",
+                    created_at: spec.3,
+                    creator: .init(address: PublishUITestService.person.artistAddress, username: PublishUITestService.person.displayName),
+                    collection: .init(name: PublishUITestService.collection.name),
+                    metadata: .init(name: spec.1, description: spec.2, image: fileURL.absoluteString)
+                )
+            }
+            let page1 = try swatches.prefix(3).map(makeMoment)
+            let page2 = try swatches.suffix(1).map(makeMoment)
+            api.timelinePages = [1: page1, 2: page2]
+            api.timelineTotalPages = 2
+        }
+        if scenario == "existingPostsError" {
+            api.failTimeline = true
+        }
         if let route = ProcessInfo.processInfo.environment["INPROCESS_UI_TEST_ROUTE"] {
             switch route {
             case "manual": model.route = .manual
             case "setup": model.route = .setup
+            case "posts": model.route = .posts
             default: model.route = .home
             }
         }

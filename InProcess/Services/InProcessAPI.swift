@@ -12,6 +12,7 @@ protocol InProcessServing {
     func simulate(_ request: CreateMomentRequest, token: APICredential) async throws
     func create(_ request: CreateMomentRequest, token: APICredential) async throws -> Publication
     func reconcile(_ draft: Draft, token: APICredential) async throws -> Publication?
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse
 }
 
 extension InProcessServing {
@@ -19,6 +20,9 @@ extension InProcessServing {
     func revokeArtistKey(id: String, token: APICredential) async throws { throw CredentialSetupError.retry }
     func createArtistKey(name: String, bootstrap: APICredential) async throws -> String {
         throw AppError.message("This service cannot create a sign-in key.")
+    }
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
+        TimelineResponse(moments: [], pagination: .init(page: page, limit: limit, total_pages: 0))
     }
 }
 
@@ -213,5 +217,14 @@ struct InProcessAPI: InProcessServing {
         }
         // Absence is not proof of failure: indexing may be delayed. Never resubmit.
         return nil
+    }
+    func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
+        let query: [URLQueryItem] = [
+            .init(name: "artist", value: artist),
+            .init(name: "limit", value: String(limit)),
+            .init(name: "page", value: String(page)),
+        ]
+        let data = try await send(request("timeline", token: token, query: query), stage: .timeline)
+        return try JSONDecoder().decode(TimelineResponse.self, from: data)
     }
 }

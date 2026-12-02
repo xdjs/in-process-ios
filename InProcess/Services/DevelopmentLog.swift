@@ -24,11 +24,11 @@ enum LogField: String, Codable {
 }
 enum LogTag: String, Codable {
     case unknown, host, uploadExtension, simulator, full, limited, denied, restricted, notRequested
-    case foreground, background, inactive, initialize, home, manual, setup, settingsReturn
+    case foreground, background, inactive, initialize, home, manual, setup, posts, settingsReturn
     case noConfiguration, busy, leaseBusy, authUnavailable, missingAlbum, permissionDenied, policyBlocked, noEligibleWork, waitingForExtension, alreadyRegistered, unmappedJob
     case registered, systemPending, succeeded
     case draft, pending, uploading, published, failed, canceled, uncertain, uploadingPhoto, uploadingMetadata, ready, submitting
-    case authCode, authVerify, artistKeyCreate, artistKeyList, artistKeyRevoke, identity, destination, mediaUpload, metadataUpload, objectReadback, momentSimulate, momentCreate, momentReconcile, endpointPreflight
+    case authCode, authVerify, artistKeyCreate, artistKeyList, artistKeyRevoke, identity, destination, mediaUpload, metadataUpload, objectReadback, momentSimulate, momentCreate, momentReconcile, timeline, endpointPreflight
     case urlError, cocoaError, photosError, keychainError, sessionExpired, cancellation, appError, otherError
     case permissionRequest, notificationSuppressed, notificationDelivered, incidentDeduplicated, configured, photoPrepared, processing, completed, failure
 }
