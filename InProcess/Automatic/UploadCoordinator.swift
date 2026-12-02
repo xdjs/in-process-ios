@@ -325,18 +325,19 @@ final class UploadCoordinator {
             if automatic { startForegroundUploads() }
         }
     }
-    /// Whether an approved photo can still be taken back: automatic uploading is off and its upload has not started.
+    /// Whether an approved item can still be taken back: automatic uploading is off for its media type and its upload has not started.
     func unapprovable(_ assetID: String) -> Bool {
-        guard state.configuration?.uploadsAutomatically == false, let record = record(for: assetID) else { return false }
-        return record.status == .pending && record.draft.stage == .draft
+        guard let configuration = state.configuration, let record = record(for: assetID) else { return false }
+        let autoEligible = record.draft.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+        return !autoEligible && record.status == .pending && record.draft.stage == .draft
     }
-    /// Takes back approvals. Photos stay in the album and return to waiting.
+    /// Takes back approvals. Items stay in the album and return to waiting.
     func unapprove(_ assetIDs: [String]) async {
         return await log.action(.queueRemove, .queue, fields: [.count: .number(assetIDs.count)], outcome: { self.diagnosticState }) {
             do {
                 let returned = try store.update { state -> [UUID] in
-                    guard state.configuration?.uploadsAutomatically == false else { return [] }
-                    return Self.returnToWaiting(&state, assetIDs: Set(assetIDs))
+                    guard let configuration = state.configuration else { return [] }
+                    return Self.returnToWaiting(&state, assetIDs: Set(assetIDs), configuration: configuration)
                 }
                 await cancelTransfers(returned)
             } catch { log.emit(.queueRemove, .queue, DevelopmentLog.safeError(error), level: .error); self.error = error.localizedDescription }
@@ -345,12 +346,16 @@ final class UploadCoordinator {
     }
     /// Cancels queued uploads that have not started, for the configured account. `nil` means every such photo.
     /// Only draft-stage records qualify, so nothing that has begun transferring or may have published is touched.
-    private static func returnToWaiting(_ state: inout UploadState, assetIDs: Set<String>?) -> [UUID] {
+    private static func returnToWaiting(_ state: inout UploadState, assetIDs: Set<String>?, configuration: AutomaticConfiguration? = nil) -> [UUID] {
         guard let owner = state.configuration?.owner.lowercased() else { return [] }
         var returned: [UUID] = []
         for i in state.records.indices where state.records[i].automatic && state.records[i].draft.owner.lowercased() == owner
             && state.records[i].status == .pending && state.records[i].draft.stage == .draft {
             if let assetIDs, !assetIDs.contains(state.records[i].draft.sourceAssetID ?? "") { continue }
+            if let configuration {
+                let autoEligible = state.records[i].draft.isVideo ? configuration.autoUploadsVideos : configuration.uploadsAutomatically
+                if autoEligible { continue }
+            }
             state.records[i].status = .canceled; state.records[i].reason = "Returned to waiting for approval."
             returned.append(state.records[i].id)
         }
