@@ -452,7 +452,9 @@ struct SinglePhotoLoading: View {
 
 extension UploadCoordinator {
     func itemState(_ assetID: String) -> AlbumItemState {
-        AlbumItemState(record(for: assetID), automatic: state.configuration?.uploadsAutomatically ?? true)
+        let isVideo = albumPhotos.first(where: { $0.id == assetID })?.isVideo ?? false
+        let automatic = isVideo ? (state.configuration?.autoUploadsVideos ?? false) : (state.configuration?.uploadsAutomatically ?? true)
+        return AlbumItemState(record(for: assetID), automatic: automatic)
     }
 }
 
