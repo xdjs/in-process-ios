@@ -875,4 +875,24 @@ import Photos
         await worker.finishForegroundUploads()
         XCTAssertEqual(api.createdRequests.last?.token.salesConfig.saleStart, "1700000500")
     }
+    func testBackgroundWorkCapPrioritizesReadyPublicationsAheadOfOlderPendingTransfers() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        let newerDate = Date(timeIntervalSince1970: 1_700_001_000)
+        library.items = [LibraryPhoto(id: "ready-newer", revision: "v1", mime: "image/jpeg", fileExtension: "jpg", creationDate: newerDate)]
+        await worker.scan()
+        try worker.store.update { state in
+            state.records[0].draft.mediaURI = "https://example.invalid/ready-newer.jpg"
+            state.records[0].draft.stage = .uploadingMetadata
+            state.records[0].status = .uploading
+        }
+        let olderPhotos = (1...8).map { i in
+            LibraryPhoto(id: "older-\(i)", revision: "v1", mime: "image/jpeg", fileExtension: "jpg",
+                         creationDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)))
+        }
+        library.items = olderPhotos + library.items
+        _ = await worker.process()
+        XCTAssertEqual(worker.record(for: "ready-newer")?.status, .published)
+        XCTAssertEqual(api.creates, 1)
+        XCTAssertEqual(api.createdRequests.first?.token.salesConfig.saleStart, "1700001000")
+    }
 }

@@ -545,9 +545,14 @@ final class UploadCoordinator {
                     $0.automatic && $0.draft.owner.lowercased() == c.owner.lowercased() && $0.status != .published && $0.status != .canceled &&
                     !($0.status == .failed && ($0.attempts >= 3 || ($0.retryAt ?? .distantPast) > now()))
                 }.sorted { lhs, rhs in
-                    let lu = lhs.status == .uncertain ? 1 : 0
-                    let ru = rhs.status == .uncertain ? 1 : 0
-                    if lu != ru { return lu < ru }
+                    // Keep transfers ready to publish ahead of pending registrations so the 8-item background cap cannot starve them.
+                    func priority(_ record: UploadRecord) -> Int {
+                        if record.status == .uncertain { return 2 }
+                        if record.draft.mediaURI != nil { return 0 }
+                        return 1
+                    }
+                    let lp = priority(lhs), rp = priority(rhs)
+                    if lp != rp { return lp < rp }
                     return Self.precedesChronologically(lhs.draft.capturedAt, rhs.draft.capturedAt)
                 }
                 log.emit(.worker, .queue, [.eligible: .number(records.count), .reason: .tag(records.isEmpty ? .noEligibleWork : .processing)])
