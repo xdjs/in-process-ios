@@ -175,7 +175,7 @@ import UniformTypeIdentifiers
                 // Keep unsupported items visible in the queue; submission reports an item error.
                 result.append(LibraryPhoto(id: asset.localIdentifier,
                     revision: String(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0),
-                    mime: format?.mime ?? "application/octet-stream", fileExtension: format?.ext ?? "unsupported",
+                    mime: format?.mime ?? (asset.mediaType == .video ? "video/unsupported" : "application/octet-stream"), fileExtension: format?.ext ?? "unsupported",
                     creationDate: asset.creationDate))
             }
             result.sort { lhs, rhs in
