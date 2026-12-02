@@ -164,6 +164,11 @@ import Foundation
             let resource = try PhotosAlbumAccess.resource(asset)
             let format = try PhotoProcessor.mediaFormat(resource.uniformTypeIdentifier)
             guard format.mime == record.draft.mime else { throw AppError.message("This item’s format changed after preparation.") }
+            let limit = record.draft.isVideo ? PhotoProcessor.maximumVideoBytes : PhotoProcessor.maximumInputBytes
+            if let size = resource.dataSize, size > limit {
+                let limitMB = limit / (1024 * 1024)
+                throw AppError.message("This rendition exceeds the app’s \(limitMB) MB upload limit. It has not been altered.")
+            }
             DevelopmentLog.shared.emit(.registration, .photokit, [.operation: .id(record.id), .cellular: .flag(cellular)])
             let destination = request(for: record.draft, cellular: cellular)
             try await PHPhotoLibrary.shared().performChanges {
