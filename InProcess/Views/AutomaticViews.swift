@@ -136,11 +136,13 @@ struct AutomaticSetupView: View {
     /// The one consent action: creates or reuses the album and saves the configuration with the chosen mode.
     private func finish() async {
         guard !working else { return }
+        guard let startingCredential = model.session?.credential else { model.expireSessionIfNeeded(); return }
         let chosenAutomatic = automatic
         if !model.accountVerifiedThisLaunch {
             verifyingAccount = true
             let verified = await model.verifyAccountForSetup()
             verifyingAccount = false
+            guard model.session?.credential == startingCredential else { return }
             guard verified else {
                 if uploads.error == nil {
                     uploads.error = model.error ?? "Connect to the internet to verify your In Process collection before finishing setup."
@@ -149,9 +151,9 @@ struct AutomaticSetupView: View {
             }
         }
         guard model.isAuthenticated, let person = model.identity, let destination = model.destination,
-              let session = model.session else { model.expireSessionIfNeeded(); return }
+              let session = model.session, session.credential == startingCredential else { model.expireSessionIfNeeded(); return }
         let (ready, found) = await loadAlbum()
-        guard ready else { accessGranted = false; return }
+        guard ready, model.session?.credential == startingCredential else { if !ready { accessGranted = false }; return }
         album = found
         let finalAutomatic = occupied != nil ? false : chosenAutomatic
         DevelopmentLog.shared.emit(.consent, .setup, [.consent: .flag(true), .automatic: .flag(finalAutomatic)])

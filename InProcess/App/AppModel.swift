@@ -194,9 +194,10 @@ final class AppModel {
         drafts.removeAccount(); drafts.removeAllPosts()
     }
     func verifyAccountForSetup() async -> Bool {
-        if accountVerifiedThisLaunch { return isAuthenticated }
+        guard let starting = session?.credential else { return false }
+        if accountVerifiedThisLaunch { return isAuthenticated && session?.credential == starting }
         await refreshAccountInBackground()
-        return accountVerifiedThisLaunch && isAuthenticated
+        return session?.credential == starting && accountVerifiedThisLaunch && isAuthenticated
     }
     func connectivityRestored() async {
         if error != nil, isAuthenticated { error = nil }
