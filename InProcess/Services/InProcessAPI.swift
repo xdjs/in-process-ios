@@ -40,6 +40,9 @@ struct InProcessAPI: InProcessServing {
         let value = URLSessionConfiguration.ephemeral
         value.urlCache = nil; value.httpCookieStorage = nil; value.urlCredentialStorage = nil
         value.requestCachePolicy = .reloadIgnoringLocalCacheData
+        value.waitsForConnectivity = false
+        value.timeoutIntervalForRequest = 15
+        value.timeoutIntervalForResource = 300
         return value
     }
     private static let liveSession = URLSession(configuration: credentialNetworkConfiguration)
@@ -49,15 +52,18 @@ struct InProcessAPI: InProcessServing {
     let storageKey: String
     let bucket: String
     let networkPolicy: (() -> Bool)?
+    let constrainedPolicy: (() -> Bool)?
+    let retryDelays: [Duration]
 
     // Explicitly isolated transport tests; never reads production configuration.
-    init(testSession: URLSession, baseURL: URL) throws {
+    init(testSession: URLSession, baseURL: URL, retryDelays: [Duration] = [.milliseconds(50), .milliseconds(100)]) throws {
         guard baseURL.host?.hasSuffix(".invalid") == true else { throw AppError.message("Tests require an isolated service.") }
         self.session = testSession; self.baseURL = baseURL; self.storageURL = baseURL
         self.storageKey = "synthetic-public-only"; self.bucket = "fixture"; self.networkPolicy = nil
+        self.constrainedPolicy = nil; self.retryDelays = retryDelays
     }
 
-    init(session: URLSession? = nil, networkPolicy: (() -> Bool)? = nil) throws {
+    init(session: URLSession? = nil, networkPolicy: (() -> Bool)? = nil, constrainedPolicy: (() -> Bool)? = nil) throws {
         // Fail closed if the UI fixture is accidentally wired to the live service.
         guard !ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ui-test-") }) else {
             throw AppError.message("Live services are disabled during the publishing UI test.")
@@ -81,6 +87,8 @@ struct InProcessAPI: InProcessServing {
             throw AppError.message("The In Process service configuration is missing.")
         }
         self.networkPolicy = networkPolicy
+        self.constrainedPolicy = constrainedPolicy
+        self.retryDelays = [.milliseconds(500), .milliseconds(1500)]
         self.session = session ?? Self.liveSession; baseURL = URL(string: "https://api.inprocess.world/api")!
         self.storageURL = storageURL; storageKey = key; self.bucket = bucket
     }
@@ -91,7 +99,7 @@ struct InProcessAPI: InProcessServing {
         var request = URLRequest(url: components.url!)
         restrictNetwork(&request)
         request.httpMethod = method; request.httpBody = body
-        request.timeoutInterval = method == "GET" ? 30 : 120
+        request.timeoutInterval = method == "GET" ? 15 : 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         token?.authorize(&request)
         return request
@@ -100,6 +108,7 @@ struct InProcessAPI: InProcessServing {
     private func restrictNetwork(_ request: inout URLRequest) {
         request.allowsCellularAccess = networkPolicy?() ?? true
         request.allowsExpensiveNetworkAccess = request.allowsCellularAccess
+        request.allowsConstrainedNetworkAccess = constrainedPolicy?() ?? true
     }
     func loggedData(for request: URLRequest, stage: LogTag) async throws -> (Data, URLResponse) {
         let span = DevelopmentLog.shared.begin(.network, .network, [.stage: .tag(stage), .cellular: .flag(request.allowsCellularAccess)])
@@ -110,17 +119,41 @@ struct InProcessAPI: InProcessServing {
             return result
         } catch { span.fail(error); throw error }
     }
+    private func dataWithBoundedRetry(for request: URLRequest, stage: LogTag) async throws -> (Data, URLResponse) {
+        let method = request.httpMethod?.uppercased() ?? "GET"
+        let isIdempotentRead = method == "GET" || method == "HEAD"
+        let maxAttempts = isIdempotentRead ? retryDelays.count + 1 : 1
+        var lastError: Error?
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            do {
+                let result = try await loggedData(for: request, stage: stage)
+                if let http = result.1 as? HTTPURLResponse, [502, 503, 504].contains(http.statusCode), attempt + 1 < maxAttempts {
+                    try await Task.sleep(for: retryDelays[attempt])
+                    continue
+                }
+                return result
+            } catch let urlError as URLError where isIdempotentRead && NetworkErrorClassifier.retryableGETErrorCodes.contains(urlError.code) && attempt + 1 < maxAttempts {
+                lastError = urlError
+                try await Task.sleep(for: retryDelays[attempt])
+            } catch {
+                throw error
+            }
+        }
+        throw lastError ?? AppError.transientNetwork("Could not reach In Process right now. Try again shortly.")
+    }
     private func send(_ request: URLRequest, stage: LogTag) async throws -> Data {
-        let (data, response) = try await loggedData(for: request, stage: stage)
-        guard let http = response as? HTTPURLResponse else { throw AppError.message("The service returned an unreadable response.") }
+        let (data, response) = try await dataWithBoundedRetry(for: request, stage: stage)
+        guard let http = response as? HTTPURLResponse else { throw AppError.transientNetwork("The service returned an unreadable response.") }
         guard (200..<300).contains(http.statusCode) else {
             switch http.statusCode {
             case 401: throw AppError.sessionExpired
             case 403 where stage == .identity || stage == .destination: throw AppError.sessionExpired
             case 403: throw AppError.message("This account is not allowed to perform that action. Your draft is saved.")
             case 402: throw AppError.message("In Process could not cover this upload. Your draft is saved. Please try again later.")
-            case 429: throw AppError.message("Too many requests. Wait a minute before trying again.")
+            case 429: throw AppError.transientNetwork("Too many requests. Wait a minute before trying again.")
             case 400, 422: throw AppError.message("The service could not accept this request. Check your details and try again.")
+            case 500...599: throw AppError.transientNetwork("In Process is temporarily unavailable (\(http.statusCode)). Your draft is saved.")
             default: throw AppError.message("In Process is unavailable (\(http.statusCode)). Your draft is saved.")
             }
         }

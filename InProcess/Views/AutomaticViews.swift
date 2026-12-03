@@ -17,6 +17,7 @@ struct AutomaticSetupView: View {
     @State private var album: String?
     /// Off until the user opts in: with it off, nothing is uploaded without their approval.
     @State private var automatic = false
+    @State private var verifyingAccount = false
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 10) {
@@ -105,7 +106,7 @@ struct AutomaticSetupView: View {
             }
         }.themeNoteCard()
     }
-    private var working: Bool { uploads.busy || uploads.preparingSetup }
+    private var working: Bool { uploads.busy || uploads.preparingSetup || verifyingAccount }
     /// Reads Photos access and the existing albums without prompting; a permission prompt needs the OK button.
     /// Losing access while on step 2 (a change made in Settings) returns to step 1.
     private func refreshSetup() async {
@@ -135,13 +136,28 @@ struct AutomaticSetupView: View {
     /// The one consent action: creates or reuses the album and saves the configuration with the chosen mode.
     private func finish() async {
         guard !working else { return }
+        guard let startingCredential = model.session?.credential else { model.expireSessionIfNeeded(); return }
+        let chosenAutomatic = automatic
+        if !model.accountVerifiedThisLaunch {
+            verifyingAccount = true
+            let verified = await model.verifyAccountForSetup()
+            verifyingAccount = false
+            guard model.session?.credential == startingCredential else { return }
+            guard verified else {
+                if uploads.error == nil {
+                    uploads.error = model.error ?? "Connect to the internet to verify your In Process collection before finishing setup."
+                }
+                return
+            }
+        }
         guard model.isAuthenticated, let person = model.identity, let destination = model.destination,
-              let session = model.session else { model.expireSessionIfNeeded(); return }
+              let session = model.session, session.credential == startingCredential else { model.expireSessionIfNeeded(); return }
         let (ready, found) = await loadAlbum()
-        guard ready else { accessGranted = false; return }
+        guard ready, model.session?.credential == startingCredential else { if !ready { accessGranted = false }; return }
         album = found
-        DevelopmentLog.shared.emit(.consent, .setup, [.consent: .flag(true), .automatic: .flag(automatic)])
-        await uploads.configure(owner: person.artistAddress, destination: destination, albumID: album, session: session, autoUpload: automatic)
+        let finalAutomatic = occupied != nil ? false : chosenAutomatic
+        DevelopmentLog.shared.emit(.consent, .setup, [.consent: .flag(true), .automatic: .flag(finalAutomatic)])
+        await uploads.configure(owner: person.artistAddress, destination: destination, albumID: album, session: session, autoUpload: finalAutomatic)
         if uploads.configured && uploads.error == nil { model.route = .home }
     }
     @ViewBuilder private var setupError: some View {

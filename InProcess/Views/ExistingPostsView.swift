@@ -1,4 +1,5 @@
 import AVKit
+import ImageIO
 import SwiftUI
 
 /// Authenticated read-only view of the signed-in artist's existing Moments on In Process.
@@ -128,9 +129,141 @@ struct ExistingPostsView: View {
     }
 }
 
+/// Shared memory + persistent disk cache with request deduplication and thumbnail downsampling.
+final class MediaImageCache: @unchecked Sendable {
+    static let shared = MediaImageCache()
+
+    private let memory = NSCache<NSString, UIImage>()
+    private let urlCache: URLCache
+    private let session: URLSession
+    private let lock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    init(diskCapacity: Int = 150 * 1024 * 1024, memoryCapacity: Int = 32 * 1024 * 1024) {
+        memory.countLimit = 250
+        memory.totalCostLimit = memoryCapacity
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let cacheDir = caches?.appendingPathComponent("InProcessMediaCache", isDirectory: true)
+        urlCache = URLCache(memoryCapacity: memoryCapacity, diskCapacity: diskCapacity, directory: cacheDir)
+        let config = URLSessionConfiguration.default
+        config.urlCache = urlCache
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
+        config.httpMaximumConnectionsPerHost = 6
+        session = URLSession(configuration: config)
+    }
+
+    private func cacheKey(url: URL, maxPixelSize: Int) -> NSString {
+        "\(url.absoluteString)|\(maxPixelSize)" as NSString
+    }
+
+    func memoryImage(for url: URL, maxPixelSize: Int) -> UIImage? {
+        memory.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize))
+    }
+
+    /// Returns any smaller cached variant (e.g., grid thumbnail) for immediate progressive display in detail view.
+    func previewImage(for url: URL, fallbackPixelSize: Int = 420) -> UIImage? {
+        memory.object(forKey: cacheKey(url: url, maxPixelSize: fallbackPixelSize))
+    }
+
+    func image(for url: URL, maxPixelSize: Int, forceReload: Bool = false, isConstrained: Bool = false) async -> UIImage? {
+        let key = cacheKey(url: url, maxPixelSize: maxPixelSize)
+        if !forceReload, let hit = memory.object(forKey: key) { return hit }
+
+        let keyString = key as String
+        if !forceReload, let existing = existingTask(for: keyString) {
+            return await existing.value
+        }
+
+        let task = Task<UIImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            let result = await self.loadUncached(url: url, maxPixelSize: maxPixelSize, forceReload: forceReload, isConstrained: isConstrained)
+            if let result {
+                let cost = Int(result.size.width * result.size.height * result.scale * result.scale * 4)
+                self.memory.setObject(result, forKey: key, cost: cost)
+            }
+            self.clearTask(for: keyString)
+            return result
+        }
+        setTask(task, for: keyString)
+        return await task.value
+    }
+
+    private func existingTask(for key: String) -> Task<UIImage?, Never>? {
+        lock.lock(); defer { lock.unlock() }
+        return inFlight[key]
+    }
+    private func setTask(_ task: Task<UIImage?, Never>, for key: String) {
+        lock.lock(); defer { lock.unlock() }
+        inFlight[key] = task
+    }
+    private func clearTask(for key: String) {
+        lock.lock(); defer { lock.unlock() }
+        inFlight.removeValue(forKey: key)
+    }
+
+    private func loadUncached(url: URL, maxPixelSize: Int, forceReload: Bool, isConstrained: Bool) async -> UIImage? {
+        if url.isFileURL {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return Self.decode(data: data, maxPixelSize: maxPixelSize)
+        }
+        let delays: [Duration] = isConstrained ? [.seconds(1.5)] : [.seconds(1), .seconds(2.5)]
+        for attempt in 0...delays.count {
+            if Task.isCancelled { return nil }
+            var request = URLRequest(url: url)
+            request.cachePolicy = (!forceReload && attempt == 0) ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData
+            request.timeoutInterval = isConstrained ? 25 : 20
+            request.allowsConstrainedNetworkAccess = true
+            do {
+                let (data, response) = try await session.data(for: request)
+                let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? true
+                if ok, let decoded = Self.decode(data: data, maxPixelSize: maxPixelSize) {
+                    if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                        urlCache.storeCachedResponse(CachedURLResponse(response: response, data: data), for: request)
+                    }
+                    return decoded
+                }
+            } catch let urlError as URLError where urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed {
+                if let cached = urlCache.cachedResponse(for: request),
+                   let decoded = Self.decode(data: cached.data, maxPixelSize: maxPixelSize) {
+                    return decoded
+                }
+                return nil
+            } catch {
+                // Fall through to bounded retry.
+            }
+            if attempt < delays.count {
+                try? await Task.sleep(for: delays[attempt])
+            }
+        }
+        return nil
+    }
+
+    static func decode(data: Data, maxPixelSize: Int) -> UIImage? {
+        guard maxPixelSize > 0, let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+        return UIImage(data: data)
+    }
+}
+
 private struct MomentImage<Content: View, Loading: View, Fallback: View>: View {
     let url: URL?
     let reloadToken: UUID
+    var maxPixelSize: Int = 420
+    var useProgressivePreview: Bool = false
+    var isConstrained: Bool = false
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let loading: () -> Loading
     @ViewBuilder let fallback: (@escaping () -> Void) -> Fallback
@@ -140,10 +273,18 @@ private struct MomentImage<Content: View, Loading: View, Fallback: View>: View {
     @State private var failed = false
     @State private var retryCount = 0
 
+    private var immediateImage: UIImage? {
+        if let loaded, loadedURL == url { return loaded }
+        guard let url else { return nil }
+        if let exact = MediaImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) { return exact }
+        if useProgressivePreview, let preview = MediaImageCache.shared.previewImage(for: url) { return preview }
+        return nil
+    }
+
     var body: some View {
         Group {
-            if let loaded, loadedURL == url {
-                content(Image(uiImage: loaded))
+            if let display = immediateImage {
+                content(Image(uiImage: display))
             } else if failed || url == nil {
                 fallback {
                     failed = false
@@ -153,7 +294,7 @@ private struct MomentImage<Content: View, Loading: View, Fallback: View>: View {
                 loading()
             }
         }
-        .task(id: "\(url?.absoluteString ?? "")-\(retryCount)") {
+        .task(id: "\(url?.absoluteString ?? "")-\(maxPixelSize)-\(retryCount)") {
             await fetch()
         }
         .onChange(of: reloadToken) { _, _ in
@@ -170,35 +311,22 @@ private struct MomentImage<Content: View, Loading: View, Fallback: View>: View {
             loadedURL = nil
             failed = false
         }
-        guard loaded == nil, let url else { return }
-        if url.isFileURL {
-            if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-                loaded = image
-                loadedURL = url
-            } else {
-                failed = true
-            }
-            return
+        guard let url else { return }
+        if loaded != nil && loadedURL == url && retryCount == 0 { return }
+        let result = await MediaImageCache.shared.image(
+            for: url,
+            maxPixelSize: maxPixelSize,
+            forceReload: retryCount > 0,
+            isConstrained: isConstrained
+        )
+        guard !Task.isCancelled else { return }
+        if let result {
+            loaded = result
+            loadedURL = url
+            failed = false
+        } else {
+            failed = true
         }
-        let delays: [Duration] = [.seconds(1), .seconds(2.5)]
-        for attempt in 0...delays.count {
-            if Task.isCancelled { return }
-            var request = URLRequest(url: url)
-            request.cachePolicy = attempt == 0 ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData
-            request.timeoutInterval = 30
-            if let (data, response) = try? await URLSession.shared.data(for: request),
-               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-               let image = UIImage(data: data) {
-                loaded = image
-                loadedURL = url
-                failed = false
-                return
-            }
-            if attempt < delays.count {
-                try? await Task.sleep(for: delays[attempt])
-            }
-        }
-        if !Task.isCancelled { failed = true }
     }
 }
 
@@ -264,10 +392,10 @@ private struct ExistingPostDetail: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let videoURL = moment.videoPlaybackURL {
-                        MomentVideoPlayer(url: videoURL)
+                        MomentVideoPlayer(url: videoURL, posterURL: moment.mediaURL)
                             .padding(.bottom, 6)
                     } else if moment.mediaURL != nil {
-                        MomentImage(url: moment.mediaURL, reloadToken: reloadToken) { image in
+                        MomentImage(url: moment.mediaURL, reloadToken: reloadToken, maxPixelSize: 1600, useProgressivePreview: true) { image in
                             image
                                 .resizable()
                                 .scaledToFit()
@@ -356,16 +484,52 @@ private struct ExistingPostDetail: View {
 
 private struct MomentVideoPlayer: View {
     let url: URL
+    let posterURL: URL?
     @State private var player: AVPlayer?
+    @State private var statusObservation: NSKeyValueObservation?
+    @State private var failed = false
 
     var body: some View {
         Group {
-            if let player {
+            if failed {
+                VStack(spacing: 12) {
+                    if let posterURL, let poster = MediaImageCache.shared.previewImage(for: posterURL) {
+                        Image(uiImage: poster)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 160)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .opacity(0.6)
+                    } else {
+                        Image(systemName: "video.slash")
+                            .font(.system(size: 24))
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                    Text("Could not load video. Check your connection and try again.")
+                        .font(Theme.footnote)
+                        .foregroundStyle(Theme.secondaryText)
+                        .multilineTextAlignment(.center)
+                    Button("Try again") { startPlayback() }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .accessibilityIdentifier("retryPostVideo")
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .themeCard()
+            } else if let player {
                 VideoPlayer(player: player)
             } else {
-                RoundedRectangle(cornerRadius: Theme.cardRadius)
-                    .fill(Theme.line.opacity(0.4))
-                    .overlay { ProgressView().tint(Theme.ink) }
+                ZStack {
+                    if let posterURL, let poster = MediaImageCache.shared.previewImage(for: posterURL) {
+                        Image(uiImage: poster)
+                            .resizable()
+                            .scaledToFill()
+                            .opacity(0.45)
+                    } else {
+                        Theme.line.opacity(0.4)
+                    }
+                    ProgressView().tint(Theme.ink)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -374,13 +538,29 @@ private struct MomentVideoPlayer: View {
         .shadow(color: Theme.ink.opacity(0.12), radius: 12, y: 6)
         .accessibilityIdentifier("postDetailVideo")
         .onAppear {
-            if player == nil {
-                player = AVPlayer(url: url)
-            }
+            if player == nil && !failed { startPlayback() }
         }
         .onDisappear {
+            statusObservation?.invalidate()
+            statusObservation = nil
             player?.pause()
             player = nil
         }
+    }
+
+    private func startPlayback() {
+        statusObservation?.invalidate()
+        failed = false
+        let asset = AVURLAsset(url: url, options: [AVURLAssetAllowsConstrainedNetworkAccessKey: true])
+        let item = AVPlayerItem(asset: asset)
+        let next = AVPlayer(playerItem: item)
+        statusObservation = item.observe(\.status, options: [.new]) { observed, _ in
+            Task { @MainActor in
+                if observed.status == .failed {
+                    self.failed = true
+                }
+            }
+        }
+        player = next
     }
 }

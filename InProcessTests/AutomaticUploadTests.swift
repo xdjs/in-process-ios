@@ -934,4 +934,41 @@ import Photos
         XCTAssertEqual(worker.record(for: "existing-vid")?.status, .published)
         XCTAssertEqual(api.creates, 2)
     }
+    func testConnectivityRestoredClearsTransientBackoffAndResumesUploads() async throws {
+        let (worker, library, _, _, _, api) = try make()
+        library.items = [
+            LibraryPhoto(id: "retryable", revision: "v1", mime: "image/jpeg", fileExtension: "jpg"),
+            LibraryPhoto(id: "exhausted", revision: "v1", mime: "image/jpeg", fileExtension: "jpg"),
+        ]
+        await worker.scan()
+        let futureRetry = time.addingTimeInterval(600)
+        try worker.store.update { state in
+            for idx in state.records.indices {
+                if state.records[idx].draft.sourceAssetID == "retryable" {
+                    state.records[idx].status = .failed
+                    state.records[idx].attempts = 1
+                    state.records[idx].retryAt = futureRetry
+                    state.records[idx].viaApp = true
+                } else if state.records[idx].draft.sourceAssetID == "exhausted" {
+                    state.records[idx].status = .failed
+                    state.records[idx].attempts = 3
+                    state.records[idx].retryAt = futureRetry
+                }
+            }
+        }
+        worker.online = true
+        worker.setForeground(true)
+        await worker.finishForegroundUploads()
+        // Before reconnect, neither should have uploaded because retryAt is in the future.
+        XCTAssertEqual(api.creates, 0)
+
+        // When connectivity returns, transient backoff (< 3 attempts) clears and publishes,
+        // while exhausted permanent failures (attempts >= 3) are not retried automatically.
+        await worker.connectivityRestored()
+        await worker.finishForegroundUploads()
+        XCTAssertEqual(worker.record(for: "retryable")?.status, .published)
+        XCTAssertEqual(worker.record(for: "exhausted")?.status, .failed)
+        XCTAssertEqual(worker.record(for: "exhausted")?.retryAt, futureRetry)
+        XCTAssertEqual(api.creates, 1)
+    }
 }

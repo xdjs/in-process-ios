@@ -15,6 +15,17 @@ struct RootView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
+                    if model.isAuthenticated && model.isOffline {
+                        Label("Offline — showing saved content", systemImage: "wifi.slash")
+                            .font(Theme.footnote)
+                            .foregroundStyle(Theme.secondaryText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, lineWidth: 1))
+                            .accessibilityIdentifier("offlineBanner")
+                    }
                     if model.restoringSession { LoadingView(message: "Opening In Process…") }
                     else if model.isSigningIn { LoadingView(message: "Signing in…") }
                     else if !model.isAuthenticated { SignInView(model: model) }

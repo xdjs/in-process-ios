@@ -136,4 +136,34 @@ struct DraftStore {
         try? FileManager.default.removeItem(at: photoURL(draft))
         try? FileManager.default.removeItem(at: posterURL(draft))
     }
+    private var accountFile: URL { directory.appendingPathComponent("account.json") }
+    func loadAccount() -> AccountSnapshot? {
+        guard let data = try? Data(contentsOf: accountFile) else { return nil }
+        return try? JSONDecoder().decode(AccountSnapshot.self, from: data)
+    }
+    func saveAccount(_ snapshot: AccountSnapshot) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: accountFile, options: [.atomic, .completeFileProtection])
+    }
+    func removeAccount() {
+        try? FileManager.default.removeItem(at: accountFile)
+    }
+    private func postsFile(for artist: String) -> URL {
+        let safe = artist.lowercased().filter { $0.isLetter || $0.isNumber }
+        return directory.appendingPathComponent("posts-\(safe.isEmpty ? "default" : safe).json")
+    }
+    func loadPosts(for artist: String) -> [TimelineResponse.Moment] {
+        guard let data = try? Data(contentsOf: postsFile(for: artist)) else { return [] }
+        return (try? JSONDecoder().decode([TimelineResponse.Moment].self, from: data)) ?? []
+    }
+    func savePosts(_ moments: [TimelineResponse.Moment], for artist: String) {
+        guard let data = try? JSONEncoder().encode(moments) else { return }
+        try? data.write(to: postsFile(for: artist), options: [.atomic, .completeFileProtection])
+    }
+    func removeAllPosts() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix("posts-") && file.pathExtension == "json" {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
 }
