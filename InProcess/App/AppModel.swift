@@ -182,8 +182,16 @@ final class AppModel {
                 log.emit(.accountLoad, .auth, DevelopmentLog.safeError(error))
                 return
             }
+            clearCachedAccountState()
             handleSetupOrAccount(error)
         }
+    }
+    private func clearCachedAccountState() {
+        accountVerifiedThisLaunch = false
+        identity = nil; destination = nil; photo = nil
+        route = .home
+        clearPosts()
+        drafts.removeAccount(); drafts.removeAllPosts()
     }
     func verifyAccountForSetup() async -> Bool {
         if accountVerifiedThisLaunch { return isAuthenticated }
@@ -402,6 +410,7 @@ final class AppModel {
                 log.emit(.accountLoad, .auth, DevelopmentLog.safeError(error))
                 return
             }
+            clearCachedAccountState()
             handle(error)
         }
     }
