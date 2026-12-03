@@ -185,6 +185,11 @@ final class AppModel {
             handleSetupOrAccount(error)
         }
     }
+    func verifyAccountForSetup() async -> Bool {
+        if accountVerifiedThisLaunch { return isAuthenticated }
+        await refreshAccountInBackground()
+        return accountVerifiedThisLaunch && isAuthenticated
+    }
     func connectivityRestored() async {
         if error != nil, isAuthenticated { error = nil }
         if !isAuthenticated, session != nil, !isBusy {

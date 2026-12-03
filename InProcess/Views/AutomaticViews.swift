@@ -135,6 +135,15 @@ struct AutomaticSetupView: View {
     /// The one consent action: creates or reuses the album and saves the configuration with the chosen mode.
     private func finish() async {
         guard !working else { return }
+        if !model.accountVerifiedThisLaunch {
+            let verified = await model.verifyAccountForSetup()
+            guard verified else {
+                if uploads.error == nil {
+                    uploads.error = model.error ?? "Connect to the internet to verify your In Process collection before finishing setup."
+                }
+                return
+            }
+        }
         guard model.isAuthenticated, let person = model.identity, let destination = model.destination,
               let session = model.session else { model.expireSessionIfNeeded(); return }
         let (ready, found) = await loadAlbum()
