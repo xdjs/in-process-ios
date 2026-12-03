@@ -607,6 +607,82 @@ import ImageIO
         }
         XCTAssertEqual(createAttempts, 1)
     }
+
+    @MainActor func testVerifyAccountForSetupRefreshesChangedCollectionAndRejectsOfflineCache() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let drafts = try DraftStore(directory: directory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let oldCollection = collection
+        let newCollection = Destination(address: "0x3333333333333333333333333333333333333333", name: "Updated", chain_id: 8453)
+        let cachedIdentity = Identity(artistAddress: owner, profile: .init(username: "Cached Artist"))
+        drafts.saveAccount(AccountSnapshot(email: "artist@example.com", owner: owner, identity: cachedIdentity, destination: oldCollection, savedAt: Date()))
+        let sessions = MemorySessions()
+        sessions.value = SavedSession(token: "art_sk_cached", email: "artist@example.com", expiresAt: .distantFuture, kind: .artistKey, owner: owner)
+
+        let api = StubAPI(owner: owner, collection: newCollection)
+        api.identityError = URLError(.notConnectedToInternet)
+        let model = AppModel(api: api, sessions: sessions, drafts: drafts)
+        await model.restore()
+        XCTAssertEqual(model.destination?.address, oldCollection.address)
+        XCTAssertFalse(model.accountVerifiedThisLaunch)
+
+        // While offline, setup verification must fail rather than saving the unverified cached collection.
+        let verifiedOffline = await model.verifyAccountForSetup()
+        XCTAssertFalse(verifiedOffline)
+
+        // Once online, setup verification refreshes to the updated default collection.
+        api.identityError = nil
+        let verifiedOnline = await model.verifyAccountForSetup()
+        XCTAssertTrue(verifiedOnline)
+        XCTAssertTrue(model.accountVerifiedThisLaunch)
+        XCTAssertEqual(model.destination?.address, newCollection.address)
+    }
+
+    @MainActor func testBackgroundRefreshClearsCachedSignInOnNonTransientAccountRejection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let drafts = try DraftStore(directory: directory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let cachedIdentity = Identity(artistAddress: owner, profile: .init(username: "Cached Artist"))
+        drafts.saveAccount(AccountSnapshot(email: "artist@example.com", owner: owner, identity: cachedIdentity, destination: collection, savedAt: Date()))
+        let sessions = MemorySessions()
+        sessions.value = SavedSession(token: "art_sk_cached", email: "artist@example.com", expiresAt: .distantFuture, kind: .artistKey, owner: owner)
+
+        let api = StubAPI(owner: owner, collection: Destination(address: collection.address, name: "Unsupported", chain_id: 1))
+        let model = AppModel(api: api, sessions: sessions, drafts: drafts)
+        await model.restore()
+        XCTAssertTrue(model.isAuthenticated)
+
+        await model.refreshAccountInBackground()
+        XCTAssertFalse(model.isAuthenticated)
+        XCTAssertNil(drafts.loadAccount())
+        XCTAssertNotNil(model.error)
+    }
+
+    @MainActor func testRefreshingFirstPagePreservesPreviouslyCachedOlderPages() async throws {
+        let (model, api) = try makeModel()
+        let drafts = model.drafts
+        let page1Moment = TimelineResponse.Moment(
+            momentID: "m-1",
+            address: collection.address,
+            token_id: "1",
+            uri: "ar://m1",
+            metadata: .init(name: "Page 1", image: "ar://img1")
+        )
+        let page2Moment = TimelineResponse.Moment(
+            momentID: "m-2",
+            address: collection.address,
+            token_id: "2",
+            uri: "ar://m2",
+            metadata: .init(name: "Page 2", image: "ar://img2")
+        )
+        drafts.savePosts([page1Moment, page2Moment], for: owner)
+        api.timelinePages = [1: [page1Moment]]
+        api.timelineTotalPages = 2
+
+        await model.loadPosts(reset: true)
+        XCTAssertEqual(model.posts.map(\.id), ["m-1"])
+        XCTAssertEqual(drafts.loadPosts(for: owner).map(\.id), ["m-1", "m-2"])
+    }
 }
 
 private final class RetryStubURLProtocol: URLProtocol {
