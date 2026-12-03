@@ -397,11 +397,14 @@ final class AppModel {
             if current.credential != session?.credential || current.kind == .bearer || identity == nil {
                 session = current; await retryAccount(); return
             }
+            if !accountVerifiedThisLaunch {
+                await refreshAccountInBackground()
+                return
+            }
             attempted = current.credential
             let person = try await tracedAPI.identity(token: current.credential)
             guard session?.credential == current.credential else { return }
             guard person.artistAddress.lowercased() == current.owner?.lowercased() else { throw CredentialSetupError.mismatch }
-            accountVerifiedThisLaunch = true
         } catch {
             // Foreground checks can overlap a later sign-out/sign-in. A late
             // rejection must never invalidate that replacement credential.
