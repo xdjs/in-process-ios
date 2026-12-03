@@ -681,10 +681,10 @@ final class AppModel {
             postsTotalPages = response.pagination.total_pages
             hasLoadedPosts = true
             let cachedPosts: [TimelineResponse.Moment]
-            if reset && response.pagination.total_pages > 1 {
-                let saved = previousPosts.count > response.moments.count ? previousPosts : drafts.loadPosts(for: artist)
-                let freshIDs = Set(response.moments.map(\.id))
-                cachedPosts = Array((response.moments + saved.filter { !freshIDs.contains($0.id) }).prefix(240))
+            if postsPage < response.pagination.total_pages {
+                let saved = previousPosts.count > posts.count ? previousPosts : drafts.loadPosts(for: artist)
+                let currentIDs = Set(posts.map(\.id))
+                cachedPosts = Array((posts + saved.filter { !currentIDs.contains($0.id) }).prefix(240))
             } else {
                 cachedPosts = Array(posts.prefix(240))
             }

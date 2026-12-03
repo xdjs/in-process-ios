@@ -675,13 +675,24 @@ import ImageIO
             uri: "ar://m2",
             metadata: .init(name: "Page 2", image: "ar://img2")
         )
-        drafts.savePosts([page1Moment, page2Moment], for: owner)
-        api.timelinePages = [1: [page1Moment]]
-        api.timelineTotalPages = 2
+        let page3Moment = TimelineResponse.Moment(
+            momentID: "m-3",
+            address: collection.address,
+            token_id: "3",
+            uri: "ar://m3",
+            metadata: .init(name: "Page 3", image: "ar://img3")
+        )
+        drafts.savePosts([page1Moment, page2Moment, page3Moment], for: owner)
+        api.timelinePages = [1: [page1Moment], 2: [page2Moment]]
+        api.timelineTotalPages = 3
 
         await model.loadPosts(reset: true)
         XCTAssertEqual(model.posts.map(\.id), ["m-1"])
-        XCTAssertEqual(drafts.loadPosts(for: owner).map(\.id), ["m-1", "m-2"])
+        XCTAssertEqual(drafts.loadPosts(for: owner).map(\.id), ["m-1", "m-2", "m-3"])
+
+        await model.loadPosts(reset: false)
+        XCTAssertEqual(model.posts.map(\.id), ["m-1", "m-2"])
+        XCTAssertEqual(drafts.loadPosts(for: owner).map(\.id), ["m-1", "m-2", "m-3"])
     }
 }
 
