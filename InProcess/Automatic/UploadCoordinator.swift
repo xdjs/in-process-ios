@@ -15,6 +15,7 @@ final class UploadCoordinator {
     var state = UploadState()
     var online = true
     var expensive = false
+    var constrained = false
     var busy = false
     var preparingSetup = false
     var error: String?
@@ -211,8 +212,25 @@ final class UploadCoordinator {
                 try store.update { $0.configuration?.signedOut = false }
                 if !c.paused { try await log.trace(.endpointCheck, .setup) { try await transfer.validateEndpoint() }; try log.trace(.extensionEnable, .photokit, [.cellular: .flag(c.cellular)]) { try enableTransfers(cellular: c.cellular) } }
                 await scan()
-            } catch { log.emit(.configuration, .setup, DevelopmentLog.safeError(error), level: .error); self.error = error.localizedDescription }
+            } catch {
+                log.emit(.configuration, .setup, DevelopmentLog.safeError(error), level: .error)
+                if !NetworkErrorClassifier.isTransient(error) {
+                    self.error = error.localizedDescription
+                }
+            }
             refresh()
+        }
+    }
+    /// Called automatically when connectivity transitions back online or improves (e.g. cellular -> Wi-Fi).
+    func connectivityRestored() async {
+        _ = try? store.update { state in
+            for idx in state.records.indices where state.records[idx].status == .failed && state.records[idx].attempts < 3 {
+                state.records[idx].retryAt = nil
+            }
+        }
+        await scan()
+        if foregroundActive {
+            startForegroundUploads()
         }
     }
     private func block(_ key: String, _ message: String) async throws {

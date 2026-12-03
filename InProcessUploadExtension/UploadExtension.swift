@@ -26,7 +26,9 @@ import Foundation
                 let store = try UploadStore.shared()
                 config.allowsCellularAccess = try store.read().configuration?.cellular ?? false
                 config.allowsExpensiveNetworkAccess = config.allowsCellularAccess
-                let api = try InProcessAPI(session: URLSession(configuration: config), networkPolicy: { (try? store.read().configuration?.cellular) ?? false })
+                config.allowsConstrainedNetworkAccess = false
+                config.waitsForConnectivity = false
+                let api = try InProcessAPI(session: URLSession(configuration: config), networkPolicy: { (try? store.read().configuration?.cellular) ?? false }, constrainedPolicy: { false })
                 let vault = KeychainCredentialVault(item: KeychainSessionStore(shared: true, accountOverride: "artist-credentials-v1"),
                     lockDirectory: store.directory, legacy: [KeychainSessionStore(shared: true)], uploadStore: store)
                 let worker = try UploadCoordinator(store: store, library: PhotosAlbumAccess(),
@@ -37,7 +39,7 @@ import Foundation
                 DevelopmentLog.shared.emit(.configuration, .photokit, [.configured: .flag(worker.configured), .enabled: .flag(worker.transfer.isEnabled), .cellular: .flag(config.allowsCellularAccess)])
                 let connectivity = await UploadConnectivity.current()
                 DevelopmentLog.shared.emit(.connectivity, .network, [.online: .flag(connectivity.online), .expensive: .flag(connectivity.expensive)])
-                worker.online = connectivity.online; worker.expensive = connectivity.expensive
+                worker.online = connectivity.online; worker.expensive = connectivity.expensive; worker.constrained = connectivity.constrained
                 try Task.checkCancellation()
                 switch await worker.processForExtension() {
                 case .processing: return .processing

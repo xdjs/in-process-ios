@@ -49,6 +49,10 @@ final class AppModel {
         }
     }
     var connectivity: UploadConnectivity?
+    var isOffline = false
+    var isConstrainedNetwork = false
+    private(set) var accountVerifiedThisLaunch = false
+    private var backgroundAccountTask: Task<Void, Never>?
     var email = ""
     var code = ""
     var codeSent = false
@@ -115,10 +119,81 @@ final class AppModel {
                     email = saved.email
                     session = saved
                     if saved.isExpired { expireSessionIfNeeded(); return }
+                    if canHydrateOffline(saved), let cached = drafts.loadAccount(),
+                       cached.email.lowercased() == saved.email.lowercased(),
+                       (saved.owner == nil || cached.owner.lowercased() == saved.owner?.lowercased()) {
+                        applyCachedAccount(cached)
+                        route = .home
+                        scheduleBackgroundAccountRefresh()
+                        return
+                    }
                     try await loadAccount()
                     route = .home
                 }
             } catch { handleSetupOrAccount(error) }
+        }
+    }
+    private func canHydrateOffline(_ saved: SavedSession) -> Bool {
+        #if DEBUG
+        if credentialValidationMode { return false }
+        #endif
+        return saved.kind == .artistKey || credentialSetup == nil
+    }
+    private func applyCachedAccount(_ cached: AccountSnapshot) {
+        identity = cached.identity
+        destination = cached.destination
+        codeSent = false
+        needsCredentialRetry = false
+        mayReplaceCredential = false
+        hydrateDraftPreview()
+        let savedPosts = drafts.loadPosts(for: cached.identity.artistAddress)
+        if !savedPosts.isEmpty {
+            posts = savedPosts
+            hasLoadedPosts = true
+        }
+    }
+    private func hydrateDraftPreview() {
+        if ownsDraft, let draft, draft.hasPhoto {
+            photo = draft.isVideo
+                ? drafts.poster(draft).flatMap(UIImage.init)
+                : (try? drafts.photo(draft)).flatMap(UIImage.init)
+        } else {
+            photo = nil
+        }
+    }
+    private func scheduleBackgroundAccountRefresh() {
+        backgroundAccountTask?.cancel()
+        backgroundAccountTask = Task { [weak self] in
+            await self?.refreshAccountInBackground()
+        }
+    }
+    func refreshAccountInBackground() async {
+        guard let currentSession = session, !currentSession.isExpired else { return }
+        let attempted = currentSession.credential
+        do {
+            try await loadAccount()
+        } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
+        } catch {
+            guard session?.credential == attempted else { return }
+            if NetworkErrorClassifier.isTransient(error) {
+                log.emit(.accountLoad, .auth, DevelopmentLog.safeError(error))
+                return
+            }
+            handleSetupOrAccount(error)
+        }
+    }
+    func connectivityRestored() async {
+        if error != nil, isAuthenticated { error = nil }
+        if !isAuthenticated, session != nil, !isBusy {
+            await retryAccount()
+        } else if isAuthenticated, !accountVerifiedThisLaunch {
+            scheduleBackgroundAccountRefresh()
+        }
+        if isAuthenticated, route == .posts, (postsError != nil || posts.isEmpty) {
+            await loadPosts(reset: true)
         }
     }
     func sendCode() async {
@@ -213,16 +288,13 @@ final class AppModel {
             guard try activeToken() == token else { throw AppError.sessionExpired }
             identity = person; destination = collection; codeSent = false
             needsCredentialRetry = false; mayReplaceCredential = false
+            accountVerifiedThisLaunch = true
+            drafts.saveAccount(AccountSnapshot(email: email, owner: person.artistAddress, identity: person, destination: collection, savedAt: Date()))
             if draft == nil {
                 let fresh = Draft(owner: person.artistAddress, destination: collection)
                 try drafts.save(fresh); draft = fresh
             }
-            if ownsDraft, let draft, draft.hasPhoto {
-                photo = draft.isVideo
-                    ? drafts.poster(draft).flatMap(UIImage.init)
-                    : UIImage(data: try drafts.photo(draft))
-            }
-            else { photo = nil }
+            hydrateDraftPreview()
             if let session { await automatic?.resumeSession(session, owner: person.artistAddress) }
             if let draft, draft.stage == .published { try uploadStore?.recordManual(draft) }
             if let credentialSetup {
@@ -255,9 +327,11 @@ final class AppModel {
             let outgoing = session
             signOutStatus = nil
             defer {
+                backgroundAccountTask?.cancel(); backgroundAccountTask = nil; accountVerifiedThisLaunch = false
                 session = nil; identity = nil; destination = nil; photo = nil; code = ""; codeSent = false
                 bootstrapSession = nil; needsCredentialRetry = false; mayReplaceCredential = false; route = .home
                 clearPosts()
+                drafts.removeAccount(); drafts.removeAllPosts()
                 credentialSetup?.discardMemory()
             }
             do {
@@ -314,10 +388,15 @@ final class AppModel {
             let person = try await tracedAPI.identity(token: current.credential)
             guard session?.credential == current.credential else { return }
             guard person.artistAddress.lowercased() == current.owner?.lowercased() else { throw CredentialSetupError.mismatch }
+            accountVerifiedThisLaunch = true
         } catch {
             // Foreground checks can overlap a later sign-out/sign-in. A late
             // rejection must never invalidate that replacement credential.
             if let attempted, session?.credential != attempted { return }
+            if NetworkErrorClassifier.isTransient(error) {
+                log.emit(.accountLoad, .auth, DevelopmentLog.safeError(error))
+                return
+            }
             handle(error)
         }
     }
@@ -554,6 +633,13 @@ final class AppModel {
 
     func loadPosts(reset: Bool = false) async {
         guard isAuthenticated, let artist = identity?.artistAddress, !loadingPosts else { return }
+        if posts.isEmpty {
+            let cached = drafts.loadPosts(for: artist)
+            if !cached.isEmpty {
+                posts = cached
+                hasLoadedPosts = true
+            }
+        }
         if !reset && hasLoadedPosts && !hasMorePosts { return }
         let nextPage = reset ? 1 : max(1, postsPage + 1)
         if reset { postsRefreshToken = UUID() }
@@ -575,6 +661,7 @@ final class AppModel {
             postsPage = response.pagination.page ?? nextPage
             postsTotalPages = response.pagination.total_pages
             hasLoadedPosts = true
+            drafts.savePosts(posts, for: artist)
         } catch is CancellationError {
             return
         } catch let error as URLError where error.code == .cancelled {
@@ -582,20 +669,26 @@ final class AppModel {
         } catch AppError.sessionExpired {
             handle(AppError.sessionExpired)
         } catch {
-            postsError = (error as? LocalizedError)?.errorDescription ?? "Could not load your In Process posts. Try again."
+            if !posts.isEmpty && NetworkErrorClassifier.isOffline(error) {
+                postsError = "You’re offline. Showing saved posts."
+            } else {
+                postsError = NetworkErrorClassifier.userMessage(for: error, fallback: "Could not load your In Process posts. Try again.")
+            }
         }
     }
 
     private func handle(_ problem: Error) {
         log.emit(.authGate, .auth, DevelopmentLog.safeError(problem), level: .error)
         if case AppError.sessionExpired = problem {
+            backgroundAccountTask?.cancel(); backgroundAccountTask = nil; accountVerifiedThisLaunch = false
             if let session { try? sessions.invalidate(session.credential) }
             cancelPhotoLoad()
             session = nil; identity = nil; destination = nil; photo = nil; code = ""; codeSent = false
             route = .home
             clearPosts()
+            drafts.removeAccount(); drafts.removeAllPosts()
             Task { await automatic?.scan() }
         }
-        error = (problem as? LocalizedError)?.errorDescription ?? "The connection was interrupted. Try again when you’re online. Your draft is saved."
+        error = NetworkErrorClassifier.userMessage(for: problem)
     }
 }

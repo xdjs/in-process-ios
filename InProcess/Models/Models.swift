@@ -3,13 +3,73 @@ import Foundation
 enum AppError: LocalizedError {
     case message(String)
     case rejectedMedia(String)
+    case transientNetwork(String)
     case sessionExpired
     var errorDescription: String? {
         switch self {
-        case .message(let text), .rejectedMedia(let text): text
+        case .message(let text), .rejectedMedia(let text), .transientNetwork(let text): text
         case .sessionExpired: "Your sign-in is no longer valid. Sign in again; your draft is saved."
         }
     }
+}
+
+enum NetworkErrorClassifier {
+    static let transientURLErrorCodes: Set<URLError.Code> = [
+        .notConnectedToInternet, .timedOut, .networkConnectionLost,
+        .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+        .dataNotAllowed, .internationalRoamingOff, .callIsActive,
+        .cannotLoadFromNetwork, .resourceUnavailable
+    ]
+    static let retryableGETErrorCodes: Set<URLError.Code> = [
+        .timedOut, .networkConnectionLost, .cannotConnectToHost,
+        .cannotFindHost, .dnsLookupFailed, .resourceUnavailable
+    ]
+    static func isTransient(_ error: Error) -> Bool {
+        if case AppError.transientNetwork = error { return true }
+        if let urlError = error as? URLError { return transientURLErrorCodes.contains(urlError.code) }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return transientURLErrorCodes.contains(URLError.Code(rawValue: nsError.code))
+        }
+        return false
+    }
+    static func isOffline(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed || urlError.code == .internationalRoamingOff
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            let code = URLError.Code(rawValue: nsError.code)
+            return code == .notConnectedToInternet || code == .dataNotAllowed || code == .internationalRoamingOff
+        }
+        return false
+    }
+    static func userMessage(for error: Error, fallback: String = "The connection was interrupted. Try again when you’re online. Your draft is saved.") -> String {
+        if let appError = error as? AppError, let description = appError.errorDescription { return description }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet:
+                return "You appear to be offline. Connect to the internet and try again."
+            case .dataNotAllowed:
+                return "Cellular data is turned off for this request. Connect to Wi-Fi or allow cellular data."
+            case .timedOut:
+                return "The request timed out on a slow connection. Try again shortly."
+            case .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return "Could not reach In Process right now. Try again when your connection improves."
+            default:
+                return fallback
+            }
+        }
+        return (error as? LocalizedError)?.errorDescription ?? fallback
+    }
+}
+
+struct AccountSnapshot: Codable, Equatable {
+    let email: String
+    let owner: String
+    let identity: Identity
+    let destination: Destination
+    let savedAt: Date
 }
 
 struct LoginResponse: Decodable { let token: String; let social_wallet: String }
@@ -192,23 +252,23 @@ struct Publication: Codable, Equatable {
     }
 }
 
-struct TimelineResponse: Decodable, Equatable {
-    struct Moment: Decodable, Identifiable, Equatable {
-        struct Creator: Decodable, Equatable {
+struct TimelineResponse: Codable, Equatable {
+    struct Moment: Codable, Identifiable, Equatable {
+        struct Creator: Codable, Equatable {
             let address: String
             let username: String?
             init(address: String, username: String? = nil) {
                 self.address = address; self.username = username
             }
         }
-        struct CollectionInfo: Decodable, Equatable {
+        struct CollectionInfo: Codable, Equatable {
             let name: String?
         }
-        struct Content: Decodable, Equatable {
+        struct Content: Codable, Equatable {
             let uri: String?
             let mime: String?
         }
-        struct Metadata: Decodable, Equatable {
+        struct Metadata: Codable, Equatable {
             let name: String?
             let description: String?
             let image: String?
@@ -220,7 +280,7 @@ struct TimelineResponse: Decodable, Equatable {
             }
         }
 
-        struct VideoPlayback: Decodable, Equatable {
+        struct VideoPlayback: Codable, Equatable {
             let provider: String?
             let playback_id: String?
             let aspect_ratio: String?
@@ -335,7 +395,7 @@ struct TimelineResponse: Decodable, Equatable {
             return nil
         }
     }
-    struct Pagination: Decodable, Equatable {
+    struct Pagination: Codable, Equatable {
         let page: Int?
         let limit: Int?
         let total_pages: Int

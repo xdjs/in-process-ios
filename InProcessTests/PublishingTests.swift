@@ -453,6 +453,178 @@ import ImageIO
         XCTAssertEqual(content["mime"], "video/quicktime")
         XCTAssertTrue(content["uri"]?.hasSuffix("-video.mov") == true)
     }
+
+    @MainActor func testColdOfflineLaunchHydratesCachedAccountAndPostsWithoutBlocking() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let drafts = try DraftStore(directory: dir)
+        let sessions = MemorySessions()
+        let savedSession = SavedSession(token: "art_sk_cached", email: "artist@example.com", expiresAt: .distantFuture, kind: .artistKey, owner: owner)
+        sessions.value = savedSession
+        let cachedIdentity = Identity(artistAddress: owner, profile: .init(username: "Cached Artist"))
+        drafts.saveAccount(AccountSnapshot(email: "artist@example.com", owner: owner, identity: cachedIdentity, destination: collection, savedAt: Date()))
+        let cachedMoment = TimelineResponse.Moment(
+            momentID: "cached-1",
+            address: collection.address,
+            token_id: "1",
+            uri: "ar://meta-1",
+            metadata: .init(name: "Offline Post", image: "ar://img-1")
+        )
+        drafts.savePosts([cachedMoment], for: owner)
+
+        let api = StubAPI(owner: owner, collection: collection)
+        api.identityError = URLError(.notConnectedToInternet)
+        api.timelineError = URLError(.notConnectedToInternet)
+
+        let model = AppModel(api: api, sessions: sessions, drafts: drafts)
+        await model.restore()
+
+        XCTAssertFalse(model.restoringSession)
+        XCTAssertTrue(model.isAuthenticated)
+        XCTAssertEqual(model.identity?.displayName, "Cached Artist")
+        XCTAssertEqual(model.posts.map(\.id), ["cached-1"])
+        XCTAssertNil(model.error)
+
+        // Wait briefly for the background refresh task to observe offline error and verify it does not sign out or error.
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(model.isAuthenticated)
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor func testBackgroundRefreshInvalidatesOn401ButNotTransientOffline() async throws {
+        let (model, api) = try makeModel()
+        let drafts = model.drafts
+        await model.refreshAccountInBackground()
+        XCTAssertTrue(model.isAuthenticated)
+        XCTAssertNotNil(drafts.loadAccount())
+
+        // Transient timeout during background refresh must keep the user signed in with no error banner.
+        api.identityError = URLError(.timedOut)
+        await model.refreshAccountInBackground()
+        XCTAssertTrue(model.isAuthenticated)
+        XCTAssertNil(model.error)
+
+        // Explicit 401 session expiry must sign out and clear cached account/posts.
+        api.identityError = AppError.sessionExpired
+        await model.refreshAccountInBackground()
+        XCTAssertFalse(model.isAuthenticated)
+        XCTAssertNil(drafts.loadAccount())
+        XCTAssertEqual(drafts.loadPosts(for: owner), [])
+        XCTAssertNotNil(model.error)
+    }
+
+    @MainActor func testLoadPostsPreservesCacheOfflineAndRecoversOnReconnect() async throws {
+        let (model, api) = try makeModel()
+        let drafts = model.drafts
+        await model.restore()
+        let first = TimelineResponse.Moment(
+            momentID: "m-1",
+            address: collection.address,
+            token_id: "1",
+            uri: "ar://meta-1",
+            metadata: .init(name: "First", image: "ar://img-1")
+        )
+        api.timelinePages = [1: [first]]
+        api.timelineTotalPages = 1
+        await model.loadPosts(reset: true)
+        XCTAssertEqual(model.posts.map(\.id), ["m-1"])
+        XCTAssertEqual(drafts.loadPosts(for: owner).map(\.id), ["m-1"])
+
+        // Offline refresh preserves previously loaded posts and shows contextual offline message.
+        api.timelineError = URLError(.notConnectedToInternet)
+        model.route = .posts
+        await model.loadPosts(reset: true)
+        XCTAssertEqual(model.posts.map(\.id), ["m-1"])
+        XCTAssertEqual(model.postsError, "You’re offline. Showing saved posts.")
+
+        // Reconnect automatically refreshes posts and clears error.
+        let second = TimelineResponse.Moment(
+            momentID: "m-2",
+            address: collection.address,
+            token_id: "2",
+            uri: "ar://meta-2",
+            metadata: .init(name: "Second", image: "ar://img-2")
+        )
+        api.timelineError = nil
+        api.timelinePages = [1: [second, first]]
+        await model.connectivityRestored()
+        XCTAssertEqual(model.posts.map(\.id), ["m-2", "m-1"])
+        XCTAssertNil(model.postsError)
+    }
+
+    func testInProcessAPIRetriesIdempotentGETButNeverRetriesCreateOrOffline() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RetryStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let api = try InProcessAPI(testSession: session, baseURL: URL(string: "https://unit.invalid/api")!, retryDelays: [.zero, .zero])
+        let token = APICredential(kind: .artistKey, secret: "art_sk_test")
+
+        // 1. Idempotent GET retries transient 503 and timeout, succeeding on 3rd attempt.
+        var getAttempts = 0
+        RetryStubURLProtocol.handler = { request in
+            getAttempts += 1
+            if getAttempts == 1 {
+                let res = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return (Data(), res)
+            }
+            if getAttempts == 2 {
+                throw URLError(.timedOut)
+            }
+            let json = #"{"artistAddress":"0x1111111111111111111111111111111111111111","profile":{"username":"Recovered"}}"#
+            let res = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(json.utf8), res)
+        }
+        let identity = try await api.identity(token: token)
+        XCTAssertEqual(getAttempts, 3)
+        XCTAssertEqual(identity.displayName, "Recovered")
+
+        // 2. Offline GET fails fast in 1 attempt (does not waste retries when offline).
+        var offlineAttempts = 0
+        RetryStubURLProtocol.handler = { _ in
+            offlineAttempts += 1
+            throw URLError(.notConnectedToInternet)
+        }
+        do {
+            _ = try await api.identity(token: token)
+            XCTFail("Expected offline error")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+        XCTAssertEqual(offlineAttempts, 1)
+
+        // 3. Non-idempotent POST moment/create NEVER retries on 503 (prevents duplicate mints).
+        var createAttempts = 0
+        RetryStubURLProtocol.handler = { request in
+            createAttempts += 1
+            let res = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+            return (Data(), res)
+        }
+        let draft = Draft(owner: owner, destination: collection)
+        do {
+            _ = try await api.create(CreateMomentRequest(draft: draft, metadataURI: "https://unit.invalid/meta.json"), token: token)
+            XCTFail("Expected 503 failure")
+        } catch AppError.transientNetwork {
+            // Expected transient classification.
+        }
+        XCTAssertEqual(createAttempts, 1)
+    }
+}
+
+private final class RetryStubURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (Data, URLResponse))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            guard let handler = Self.handler else { throw URLError(.unknown) }
+            let (data, response) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+    override func stopLoading() {}
 }
 
 final class MemorySessions: SessionStoring {
@@ -470,11 +642,16 @@ final class StubAPI: InProcessServing {
     var uploadedObjects: [(object: String, contentType: String, data: Data)] = []
     var createdRequests: [CreateMomentRequest] = []
     var failCreate = false; var failMetadataOnce = false
+    var identityError: Error?
+    var timelineError: Error?
     var reconciled: Publication?
     init(owner: String, collection: Destination) { self.owner = owner; self.collection = collection }
     func sendCode(email: String) async throws { }
     func login(email: String, code: String) async throws -> LoginResponse { throw AppError.message("Not used by publication tests") }
-    func identity(token: APICredential) async throws -> Identity { Identity(artistAddress: owner, profile: .init(username: "Local test")) }
+    func identity(token: APICredential) async throws -> Identity {
+        if let identityError { throw identityError }
+        return Identity(artistAddress: owner, profile: .init(username: "Local test"))
+    }
     func destination(token: APICredential) async throws -> Destination { collection }
     func upload(data: Data, object: String, contentType: String) async throws -> String {
         uploads += 1
@@ -496,6 +673,7 @@ final class StubAPI: InProcessServing {
     var timelineRequests: [(artist: String, page: Int, limit: Int)] = []
     func timeline(artist: String, page: Int, limit: Int, token: APICredential) async throws -> TimelineResponse {
         timelineRequests.append((artist, page, limit))
+        if let timelineError { throw timelineError }
         if failTimeline { throw AppError.message("Timeline unavailable.") }
         return TimelineResponse(moments: timelinePages[page] ?? [], pagination: .init(page: page, limit: limit, total_pages: timelineTotalPages))
     }

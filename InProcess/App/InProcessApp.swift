@@ -74,7 +74,16 @@ struct InProcessApp: App {
             #if DEBUG && !targetEnvironment(simulator)
             model.credentialValidationMode = validatingCredential
             #endif
-            model.connectivity = UploadConnectivity(coordinator: automatic)
+            model.connectivity = UploadConnectivity(
+                coordinator: automatic,
+                onStateChange: { [weak model] online, _, constrained in
+                    model?.isOffline = !online
+                    model?.isConstrainedNetwork = constrained
+                },
+                onReconnect: { [weak model] in
+                    await model?.connectivityRestored()
+                }
+            )
             library.changed = { [weak automatic] in Task { await automatic?.refreshConfiguration(); await automatic?.scan() } }
             _model = State(initialValue: model)
         } catch { DevelopmentLog.shared.emit(.lifecycle, .app, DevelopmentLog.safeError(error), level: .error); _startupError = State(initialValue: error.localizedDescription) }
