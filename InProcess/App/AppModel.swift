@@ -667,6 +667,7 @@ final class AppModel {
             let token = try activeToken()
             let response = try await tracedAPI.timeline(artist: artist, page: nextPage, limit: 24, token: token)
             guard identity?.artistAddress.lowercased() == artist.lowercased(), isAuthenticated else { return }
+            let previousPosts = posts
             if reset {
                 posts = response.moments
             } else {
@@ -678,7 +679,15 @@ final class AppModel {
             postsPage = response.pagination.page ?? nextPage
             postsTotalPages = response.pagination.total_pages
             hasLoadedPosts = true
-            drafts.savePosts(posts, for: artist)
+            let cachedPosts: [TimelineResponse.Moment]
+            if reset && response.pagination.total_pages > 1 {
+                let saved = previousPosts.count > response.moments.count ? previousPosts : drafts.loadPosts(for: artist)
+                let freshIDs = Set(response.moments.map(\.id))
+                cachedPosts = Array((response.moments + saved.filter { !freshIDs.contains($0.id) }).prefix(240))
+            } else {
+                cachedPosts = Array(posts.prefix(240))
+            }
+            drafts.savePosts(cachedPosts, for: artist)
         } catch is CancellationError {
             return
         } catch let error as URLError where error.code == .cancelled {
